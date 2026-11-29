@@ -3363,7 +3363,7 @@ async function generateGameStoryGenerator(env, body) {
    Requires migration 0002_secure_crm_auth.sql before deployment.
    Passwords: PBKDF2-SHA256; sessions: opaque bearer tokens stored hashed.
 ========================================================= */
-const CRM_AUTH_ITERATIONS = 210000;
+const CRM_AUTH_ITERATIONS = 100000; // Cloudflare Workers Web Crypto maximum supported PBKDF2 iterations
 const CRM_SESSION_DAYS = 30;
 
 function crmB64(bytes) {
