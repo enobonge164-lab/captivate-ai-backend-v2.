@@ -4,7 +4,7 @@
    Stable Core Engine + App Builder + Code Generation Assistant
 ========================================================= */
 
-const API_VERSION = "9.0-phase2-secure-crm";
+const API_VERSION = "9.1-business-os-modules";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -3712,6 +3712,96 @@ async function crmHandleCollection(request, env, url, collection, business) {
   return errorResponse("Unsupported CRM operation.", 405);
 }
 
+
+/* =========================================================
+   BUSINESS OS RELEASE 1 — SALES, SUPPORT, WHATSAPP,
+   ANALYTICS AND AUTOMATION
+   All data access is scoped to authContext.business_id.
+========================================================= */
+function osNow(){return new Date().toISOString();}
+function osId(){return crypto.randomUUID();}
+function osText(v,n=3000){return cleanText(v,n);}
+function osBody(request){return request.json().catch(()=>null);}
+function osRows(r){return r?.results||[];}
+async function osList(db,sql,...args){return osRows(await db.prepare(sql).bind(...args).all());}
+async function osOne(db,sql,...args){return db.prepare(sql).bind(...args).first();}
+function osOut(data,status=200){return crmJson(data,status);}
+
+async function osSales(db,bid){
+ const deals=await osList(db,'SELECT d.*,c.name AS contact_name FROM crm_deals d LEFT JOIN crm_contacts c ON c.id=d.contact_id AND c.business_id=d.business_id WHERE d.business_id=? ORDER BY d.rowid DESC',bid);
+ const activities=await osList(db,'SELECT * FROM crm_activities WHERE business_id=? ORDER BY rowid DESC LIMIT 100',bid);
+ const stages=['New','Qualified','Proposal','Negotiation','Won','Lost'];
+ const pipeline=stages.map(stage=>({stage,count:deals.filter(d=>String(d.stage).toLowerCase()===stage.toLowerCase()).length,value_minor:deals.filter(d=>String(d.stage).toLowerCase()===stage.toLowerCase()).reduce((a,d)=>a+(Number(d.value_minor)||0),0)}));
+ return {deals,activities,pipeline,totals:{open:deals.filter(d=>!['won','lost'].includes(String(d.stage).toLowerCase())).length,won:deals.filter(d=>String(d.stage).toLowerCase()==='won').length,lost:deals.filter(d=>String(d.stage).toLowerCase()==='lost').length,pipeline_minor:deals.filter(d=>!['won','lost'].includes(String(d.stage).toLowerCase())).reduce((a,d)=>a+(Number(d.value_minor)||0),0),won_minor:deals.filter(d=>String(d.stage).toLowerCase()==='won').reduce((a,d)=>a+(Number(d.value_minor)||0),0)}};
+}
+async function osSupport(request,env,bid,url){
+ const db=env.CRM_DB,parts=url.pathname.split('/').filter(Boolean),id=parts[3]?decodeURIComponent(parts[3]):'',method=request.method;
+ if(parts[2]==='tickets'){
+  if(method==='GET'&&!id){const rows=await osList(db,`SELECT t.*,c.name AS contact_name,(SELECT COUNT(*) FROM crm_support_messages m WHERE m.ticket_id=t.id AND m.business_id=t.business_id) AS message_count FROM crm_support_tickets t LEFT JOIN crm_contacts c ON c.id=t.contact_id AND c.business_id=t.business_id WHERE t.business_id=? ORDER BY t.updated_at DESC`,bid);return osOut({success:true,records:rows});}
+  if(method==='GET'&&id){const ticket=await osOne(db,'SELECT * FROM crm_support_tickets WHERE id=? AND business_id=?',id,bid);if(!ticket)return errorResponse('Support ticket not found.',404);const messages=await osList(db,'SELECT * FROM crm_support_messages WHERE ticket_id=? AND business_id=? ORDER BY created_at',id,bid);return osOut({success:true,ticket,messages});}
+  if(['POST','PUT','PATCH'].includes(method)){
+   const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);
+   const oldTicket=(method!=='POST'&&id)?await osOne(db,'SELECT * FROM crm_support_tickets WHERE id=? AND business_id=?',id,bid):null;
+   if(method!=='POST'&&!oldTicket)return errorResponse('Support ticket not found.',404);
+   const subject=osText(b.subject??oldTicket?.subject,180),description=osText(b.description??oldTicket?.description,4000),priority=['Low','Normal','High','Urgent'].includes(b.priority)?b.priority:(oldTicket?.priority||'Normal'),status=['Open','Pending','Resolved','Closed'].includes(b.status)?b.status:(oldTicket?.status||'Open');
+   if(!subject)return errorResponse('Ticket subject is required.',400);
+   const contactId=osText(b.contact_id??oldTicket?.contact_id,80)||null;if(contactId&&!(await crmFind(db,'contacts',contactId,bid)))return errorResponse('Contact does not belong to this business.',400);
+   const tid=id||osId(),now=osNow();
+   if(method==='POST')await db.prepare('INSERT INTO crm_support_tickets (id,business_id,contact_id,subject,description,priority,status,channel,created_at,updated_at,resolved_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(tid,bid,contactId,subject,description,priority,status,osText(b.channel||'Dashboard',40),now,now,status==='Resolved'?now:null).run();
+   else {if(!(await osOne(db,'SELECT id FROM crm_support_tickets WHERE id=? AND business_id=?',id,bid)))return errorResponse('Support ticket not found.',404);await db.prepare('UPDATE crm_support_tickets SET contact_id=?,subject=?,description=?,priority=?,status=?,updated_at=?,resolved_at=? WHERE id=? AND business_id=?').bind(contactId,subject,description,priority,status,now,status==='Resolved'?now:null,id,bid).run();}
+   return osOut({success:true,ticket:await osOne(db,'SELECT * FROM crm_support_tickets WHERE id=? AND business_id=?',tid,bid)},method==='POST'?201:200);
+  }
+  if(method==='DELETE'&&id){await db.prepare('DELETE FROM crm_support_messages WHERE ticket_id=? AND business_id=?').bind(id,bid).run();const r=await db.prepare('DELETE FROM crm_support_tickets WHERE id=? AND business_id=?').bind(id,bid).run();return (r.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse('Ticket not found.',404);}
+ }
+ if(parts[2]==='messages'&&method==='POST'){
+  const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const ticketId=osText(b.ticket_id,80),message=osText(b.message,4000);if(!ticketId||!message)return errorResponse('Ticket and message are required.',400);
+  if(!(await osOne(db,'SELECT id FROM crm_support_tickets WHERE id=? AND business_id=?',ticketId,bid)))return errorResponse('Ticket not found in this business.',404);
+  const mid=osId(),now=osNow();await db.prepare('INSERT INTO crm_support_messages (id,business_id,ticket_id,sender_type,message,created_at) VALUES (?,?,?,?,?,?)').bind(mid,bid,ticketId,'owner',message,now).run();await db.prepare('UPDATE crm_support_tickets SET updated_at=? WHERE id=? AND business_id=?').bind(now,ticketId,bid).run();return osOut({success:true,message:{id:mid,ticket_id:ticketId,sender_type:'owner',message,created_at:now}},201);
+ }
+ return errorResponse('Support endpoint not found.',404);
+}
+async function osWhatsApp(request,env,bid,url){
+ const db=env.CRM_DB,parts=url.pathname.split('/').filter(Boolean),action=parts[2],method=request.method;
+ if(action==='config'&&method==='GET'){const c=await osOne(db,'SELECT id,phone_number_id,business_account_id,display_phone,enabled,updated_at FROM crm_whatsapp_configs WHERE business_id=? LIMIT 1',bid);return osOut({success:true,config:c||{enabled:0}});}
+ if(action==='config'&&['POST','PUT'].includes(method)){const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const phone=osText(b.phone_number_id,80),waba=osText(b.business_account_id,80),display=osText(b.display_phone,40);if(!phone)return errorResponse('WhatsApp Phone Number ID is required.',400);const id=osId(),now=osNow();await db.prepare(`INSERT INTO crm_whatsapp_configs (id,business_id,phone_number_id,business_account_id,display_phone,enabled,updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(business_id) DO UPDATE SET phone_number_id=excluded.phone_number_id,business_account_id=excluded.business_account_id,display_phone=excluded.display_phone,enabled=excluded.enabled,updated_at=excluded.updated_at`).bind(id,bid,phone,waba,display,b.enabled?1:0,now).run();return osOut({success:true,config:await osOne(db,'SELECT id,phone_number_id,business_account_id,display_phone,enabled,updated_at FROM crm_whatsapp_configs WHERE business_id=?',bid)});}
+ if(action==='messages'&&method==='GET'){const rows=await osList(db,'SELECT * FROM crm_whatsapp_messages WHERE business_id=? ORDER BY created_at DESC LIMIT 200',bid);return osOut({success:true,records:rows});}
+ if(action==='send'&&method==='POST'){
+  const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const to=osText(b.to,40).replace(/[^0-9]/g,''),body=osText(b.message,4000);if(!to||!body)return errorResponse('Recipient phone number and message are required.',400);
+  const cfg=await osOne(db,'SELECT phone_number_id,enabled FROM crm_whatsapp_configs WHERE business_id=?',bid);if(!cfg?.enabled)return errorResponse('Connect and enable your WhatsApp Business number first.',400);if(!env.WHATSAPP_ACCESS_TOKEN||!env.WHATSAPP_API_VERSION)return errorResponse('WhatsApp credentials are not configured. Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_API_VERSION as Worker secrets/variables.',503);
+  const resp=await fetch(`https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${encodeURIComponent(cfg.phone_number_id)}/messages`,{method:'POST',headers:{Authorization:`Bearer ${env.WHATSAPP_ACCESS_TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify({messaging_product:'whatsapp',recipient_type:'individual',to,type:'text',text:{preview_url:false,body}})});
+  const data=await resp.json().catch(()=>({}));if(!resp.ok){console.error('WhatsApp send failed',resp.status,data?.error?.code);return errorResponse(data?.error?.message||'WhatsApp message could not be sent.',502);}
+  const mid=osId();await db.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(mid,bid,null,data?.messages?.[0]?.id||null,'outbound',to,body,'sent',osNow()).run();return osOut({success:true,message:{id:mid,provider_id:data?.messages?.[0]?.id,status:'sent'}} ,201);
+ }
+ return errorResponse('WhatsApp endpoint not found.',404);
+}
+async function osAnalytics(db,bid){
+ const [contacts,deals,tickets,msgs,runs]=await Promise.all([
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN record_type="Lead" THEN 1 ELSE 0 END) leads,SUM(CASE WHEN record_type="Customer" THEN 1 ELSE 0 END) customers FROM crm_contacts WHERE business_id=?',bid),
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN lower(stage) NOT IN ("won","lost") THEN 1 ELSE 0 END) open_count,SUM(CASE WHEN lower(stage)="won" THEN 1 ELSE 0 END) won_count,SUM(CASE WHEN lower(stage)="lost" THEN 1 ELSE 0 END) lost_count,SUM(CASE WHEN lower(stage)="won" THEN value_minor ELSE 0 END) won_minor,SUM(CASE WHEN lower(stage) NOT IN ("won","lost") THEN value_minor ELSE 0 END) open_minor FROM crm_deals WHERE business_id=?',bid),
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN status="Open" THEN 1 ELSE 0 END) open_count,SUM(CASE WHEN status="Resolved" THEN 1 ELSE 0 END) resolved_count FROM crm_support_tickets WHERE business_id=?',bid),
+  osOne(db,'SELECT COUNT(*) total FROM crm_whatsapp_messages WHERE business_id=?',bid),
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN status="success" THEN 1 ELSE 0 END) succeeded FROM crm_automation_runs WHERE business_id=?',bid)
+ ]);
+ const stages=await osList(db,'SELECT stage,COUNT(*) count,COALESCE(SUM(value_minor),0) value_minor FROM crm_deals WHERE business_id=? GROUP BY stage ORDER BY stage',bid);
+ const recent=await osList(db,'SELECT substr(created_at,1,7) month,COUNT(*) count FROM crm_contacts WHERE business_id=? GROUP BY substr(created_at,1,7) ORDER BY month DESC LIMIT 6',bid).catch(()=>[]);
+ return {success:true,metrics:{contacts:contacts?.total||0,leads:contacts?.leads||0,customers:contacts?.customers||0,deals:deals?.total||0,open_deals:deals?.open_count||0,won_deals:deals?.won_count||0,lost_deals:deals?.lost_count||0,won_minor:deals?.won_minor||0,open_minor:deals?.open_minor||0,support_tickets:tickets?.total||0,open_tickets:tickets?.open_count||0,resolved_tickets:tickets?.resolved_count||0,whatsapp_messages:msgs?.total||0,automation_runs:runs?.total||0,automation_succeeded:runs?.succeeded||0},deal_stages:stages,contact_trend:recent};
+}
+async function osAutomation(request,env,bid,url){
+ const db=env.CRM_DB,parts=url.pathname.split('/').filter(Boolean),id=parts[2]&&parts[2]!=='automation'&&parts[2]!=='runs'?decodeURIComponent(parts[2]):'',method=request.method;
+ if(parts[2]==='runs'&&method==='GET'){const records=await osList(db,'SELECT r.*,a.name AS rule_name FROM crm_automation_runs r LEFT JOIN crm_automation_rules a ON a.id=r.rule_id AND a.business_id=r.business_id WHERE r.business_id=? ORDER BY r.started_at DESC LIMIT 100',bid);return osOut({success:true,records});}
+ if(method==='GET'&&!id){const records=await osList(db,'SELECT * FROM crm_automation_rules WHERE business_id=? ORDER BY created_at DESC',bid);return osOut({success:true,records});}
+ if(method==='POST'&&!id){const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const name=osText(b.name,120),trigger=['manual','new_contact','deal_stage_changed','ticket_created'].includes(b.trigger_type)?b.trigger_type:'manual',action=['create_activity','create_support_ticket','update_deal_stage'].includes(b.action_type)?b.action_type:'';if(!name||!action)return errorResponse('Rule name and a supported action are required.',400);const rid=osId(),now=osNow();await db.prepare('INSERT INTO crm_automation_rules (id,business_id,name,description,trigger_type,action_type,action_config_json,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)').bind(rid,bid,name,osText(b.description,500),trigger,action,JSON.stringify(b.action_config||{}),b.enabled===false?0:1,now,now).run();return osOut({success:true,record:await osOne(db,'SELECT * FROM crm_automation_rules WHERE id=? AND business_id=?',rid,bid)},201);}
+ if(method==='PUT'&&id){const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const old=await osOne(db,'SELECT * FROM crm_automation_rules WHERE id=? AND business_id=?',id,bid);if(!old)return errorResponse('Automation rule not found.',404);const action=['create_activity','create_support_ticket','update_deal_stage'].includes(b.action_type)?b.action_type:old.action_type;await db.prepare('UPDATE crm_automation_rules SET name=?,description=?,trigger_type=?,action_type=?,action_config_json=?,enabled=?,updated_at=? WHERE id=? AND business_id=?').bind(osText(b.name||old.name,120),osText(b.description??old.description,500),b.trigger_type||old.trigger_type,action,JSON.stringify(b.action_config??JSON.parse(old.action_config_json||'{}')),b.enabled===undefined?old.enabled:(b.enabled?1:0),osNow(),id,bid).run();return osOut({success:true,record:await osOne(db,'SELECT * FROM crm_automation_rules WHERE id=? AND business_id=?',id,bid)});}
+ if(method==='DELETE'&&id){await db.prepare('DELETE FROM crm_automation_runs WHERE rule_id=? AND business_id=?').bind(id,bid).run();const r=await db.prepare('DELETE FROM crm_automation_rules WHERE id=? AND business_id=?').bind(id,bid).run();return (r.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse('Automation rule not found.',404);}
+ if(method==='POST'&&parts[3]==='run'&&id){const rule=await osOne(db,'SELECT * FROM crm_automation_rules WHERE id=? AND business_id=?',id,bid);if(!rule)return errorResponse('Automation rule not found.',404);if(!rule.enabled)return errorResponse('Enable this rule before running it.',400);let cfg={};try{cfg=JSON.parse(rule.action_config_json||'{}')}catch(_){}const runId=osId(),start=osNow();let result={};try{
+  if(rule.action_type==='create_activity'){const title=osText(cfg.title||rule.name,180);await db.prepare('INSERT INTO crm_activities (id,business_id,contact_id,deal_id,activity_type,title,details,due_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(osId(),bid,null,null,'Automation',title,osText(cfg.details||rule.description,3000),cfg.due_at||null,null).run();result={created:'activity',title};}
+  else if(rule.action_type==='create_support_ticket'){const subject=osText(cfg.subject||rule.name,180);await db.prepare('INSERT INTO crm_support_tickets (id,business_id,contact_id,subject,description,priority,status,channel,created_at,updated_at,resolved_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(osId(),bid,null,subject,osText(cfg.description||rule.description,3000),'Normal','Open','Automation',start,start,null).run();result={created:'support_ticket',subject};}
+  else if(rule.action_type==='update_deal_stage'){const dealId=osText(cfg.deal_id,80),stage=osText(cfg.stage,40);if(!dealId||!['New','Qualified','Proposal','Negotiation','Won','Lost'].includes(stage))throw Error('Configure a valid deal ID and stage first.');const r=await db.prepare('UPDATE crm_deals SET stage=? WHERE id=? AND business_id=?').bind(stage,dealId,bid).run();if(!r.meta?.changes)throw Error('Deal not found in this business.');result={updated:'deal',deal_id:dealId,stage};}
+  await db.prepare('INSERT INTO crm_automation_runs (id,business_id,rule_id,status,result_json,started_at,finished_at) VALUES (?,?,?,?,?,?,?)').bind(runId,bid,id,'success',JSON.stringify(result),start,osNow()).run();await db.prepare('UPDATE crm_automation_rules SET last_run_at=? WHERE id=? AND business_id=?').bind(osNow(),id,bid).run();return osOut({success:true,result});
+ }catch(e){await db.prepare('INSERT INTO crm_automation_runs (id,business_id,rule_id,status,result_json,error,started_at,finished_at) VALUES (?,?,?,?,?,?,?,?)').bind(runId,bid,id,'failed','{}',osText(e.message,500),start,osNow()).run();return errorResponse(e.message||'Automation failed.',400);}}
+ return errorResponse('Automation endpoint not found.',404);
+}
+
 async function handleCrmRequest(request, env, url, authContext) {
   if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing. Bind your database as CRM_DB.",500);
   try {
@@ -3743,6 +3833,11 @@ async function handleCrmRequest(request, env, url, authContext) {
         `BUSINESS CRM DATA (limited sample):\n${JSON.stringify(context)}\n\nOWNER REQUEST:\n${question}`,1800,MODELS.TEXT);
       return crmJson({success:true,answer:cleanResult(extractText(answer)),model:MODELS.TEXT});
     }
+    if(path==="/crm/sales" && request.method==="GET") return osOut({success:true,...await osSales(env.CRM_DB,authContext.business_id)});
+    if(path.startsWith("/crm/support/")) return await osSupport(request,env,authContext.business_id,url);
+    if(path.startsWith("/crm/whatsapp/")) return await osWhatsApp(request,env,authContext.business_id,url);
+    if(path==="/crm/analytics" && request.method==="GET") return await osAnalytics(env.CRM_DB,authContext.business_id).then(osOut);
+    if(path.startsWith("/crm/automation")) return await osAutomation(request,env,authContext.business_id,url);
     const match=path.match(/^\/crm\/(contacts|deals|activities)(?:\/([^/]+))?$/);
     if (match) return await crmHandleCollection(request,env,url,match[1],{id:authContext.business_id,name:authContext.business_name});
     return errorResponse("CRM endpoint not found.",404);
@@ -3750,6 +3845,31 @@ async function handleCrmRequest(request, env, url, authContext) {
     console.error("CAPTIVATE CRM D1 error:",error);
     return errorResponse(error?.message||"CRM database operation failed.",500);
   }
+}
+
+async function osWhatsAppWebhook(request,env){
+ const url=new URL(request.url);
+ if(request.method==='GET'){
+  const mode=url.searchParams.get('hub.mode'),token=url.searchParams.get('hub.verify_token'),challenge=url.searchParams.get('hub.challenge');
+  if(mode==='subscribe'&&env.WHATSAPP_VERIFY_TOKEN&&token===env.WHATSAPP_VERIFY_TOKEN)return new Response(challenge||'',{status:200,headers:{'Content-Type':'text/plain'}});
+  return new Response('Forbidden',{status:403});
+ }
+ if(request.method!=='POST')return new Response('Method not allowed',{status:405});
+ if(!env.CRM_DB||!env.WHATSAPP_APP_SECRET)return new Response('Webhook is not configured',{status:503});
+ const raw=await request.text(),signature=request.headers.get('X-Hub-Signature-256')||'';
+ const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(env.WHATSAPP_APP_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const digest=new Uint8Array(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(raw)));
+ const expected='sha256='+Array.from(digest,b=>b.toString(16).padStart(2,'0')).join('');
+ if(signature.length!==expected.length)return new Response('Invalid signature',{status:401});
+ let diff=0;for(let i=0;i<signature.length;i++)diff|=signature.charCodeAt(i)^expected.charCodeAt(i);if(diff!==0)return new Response('Invalid signature',{status:401});
+ let payload;try{payload=JSON.parse(raw)}catch(_){return new Response('Invalid JSON',{status:400});}
+ for(const entry of payload.entry||[])for(const change of entry.changes||[]){const value=change.value||{},phoneId=value.metadata?.phone_number_id;if(!phoneId)continue;const cfg=await env.CRM_DB.prepare('SELECT business_id FROM crm_whatsapp_configs WHERE phone_number_id=? AND enabled=1 LIMIT 1').bind(String(phoneId)).first();if(!cfg)continue;
+  for(const msg of value.messages||[]){const from=osText(msg.from,40),body=osText(msg.text?.body||msg.button?.text||msg.interactive?.button_reply?.title||'[Non-text WhatsApp message]',4000);if(!from)continue;const existing=await env.CRM_DB.prepare('SELECT id FROM crm_contacts WHERE business_id=? AND phone IN (?,?) LIMIT 1').bind(cfg.business_id,from,'+'+from).first();let contactId=existing?.id||null;if(!contactId){contactId=osId();const profile=(value.contacts||[]).find(x=>x.wa_id===from)?.profile?.name||'';await env.CRM_DB.prepare("INSERT INTO crm_contacts (id,business_id,name,company,email,phone,record_type,source,notes) VALUES (?,?,?,?,?,?,?,?,?)").bind(contactId,cfg.business_id,osText(profile||from,120),'','','+'+from,'Lead','WhatsApp','Created from inbound WhatsApp message').run();}
+   await env.CRM_DB.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(osId(),cfg.business_id,contactId,osText(msg.id,180),'inbound','+'+from,body,'received',new Date(Number(msg.timestamp||Date.now()/1000)*1000).toISOString()).run();
+  }
+  for(const status of value.statuses||[]){await env.CRM_DB.prepare('UPDATE crm_whatsapp_messages SET status=? WHERE wa_message_id=? AND business_id=?').bind(osText(status.status,40),osText(status.id,180),cfg.business_id).run();}
+ }
+ return new Response('EVENT_RECEIVED',{status:200});
 }
 
 /* =========================================================
@@ -3779,6 +3899,7 @@ export default {
       // Phase 2 public authentication endpoints; all CRM data routes require a valid session.
       const requestUrl = new URL(request.url);
       const requestPath = requestUrl.pathname.replace(/\/+$/, "");
+      if (requestPath === "/webhooks/whatsapp") return await osWhatsAppWebhook(request,env);
       if (requestPath === "/auth/register" && request.method === "POST") return await crmAuthRegister(request,env);
       if (requestPath === "/auth/login" && request.method === "POST") return await crmAuthLogin(request,env);
       if (requestPath.startsWith("/auth/") && !["/auth/me","/auth/logout"].includes(requestPath)) return errorResponse("Authentication endpoint not found.",404);
