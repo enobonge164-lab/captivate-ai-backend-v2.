@@ -4,7 +4,7 @@
    Stable Core Engine + Business OS Automation Release 2
 ========================================================= */
 
-const API_VERSION = "9.2-automation-release-2";
+const API_VERSION = "9.3-business-os-completion";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -3752,8 +3752,17 @@ async function osSupport(request,env,bid,url){
    const tid=id||osId(),now=osNow();
    if(method==='POST')await db.prepare('INSERT INTO crm_support_tickets (id,business_id,contact_id,subject,description,priority,status,channel,created_at,updated_at,resolved_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(tid,bid,contactId,subject,description,priority,status,osText(b.channel||'Dashboard',40),now,now,status==='Resolved'?now:null).run();
    else {if(!(await osOne(db,'SELECT id FROM crm_support_tickets WHERE id=? AND business_id=?',id,bid)))return errorResponse('Support ticket not found.',404);await db.prepare('UPDATE crm_support_tickets SET contact_id=?,subject=?,description=?,priority=?,status=?,updated_at=?,resolved_at=? WHERE id=? AND business_id=?').bind(contactId,subject,description,priority,status,now,status==='Resolved'?now:null,id,bid).run();}
-   if(method==='POST')await osRunAutomationEvent(db,bid,'ticket_created',{ticket_id:tid,contact_id:contactId,subject}).catch(e=>console.error('ticket_created automation:',e));
-   return osOut({success:true,ticket:await osOne(db,'SELECT * FROM crm_support_tickets WHERE id=? AND business_id=?',tid,bid)},method==='POST'?201:200);
+   let automation={matched:0,outcomes:[],dispatch_error:null};
+   if(method==='POST'){
+    try{
+     const outcomes=await osRunAutomationEvent(db,bid,'ticket_created',{ticket_id:tid,contact_id:contactId,subject});
+     automation={matched:outcomes.length,outcomes,dispatch_error:null};
+    }catch(e){
+     console.error('ticket_created automation dispatch failed:',e);
+     automation={matched:0,outcomes:[],dispatch_error:osText(e?.message||e,500)};
+    }
+   }
+   return osOut({success:true,ticket:await osOne(db,'SELECT * FROM crm_support_tickets WHERE id=? AND business_id=?',tid,bid),automation},method==='POST'?201:200);
   }
   if(method==='DELETE'&&id){await db.prepare('DELETE FROM crm_support_messages WHERE ticket_id=? AND business_id=?').bind(id,bid).run();const r=await db.prepare('DELETE FROM crm_support_tickets WHERE id=? AND business_id=?').bind(id,bid).run();return (r.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse('Ticket not found.',404);}
  }
@@ -3766,15 +3775,33 @@ async function osSupport(request,env,bid,url){
 }
 async function osWhatsApp(request,env,bid,url){
  const db=env.CRM_DB,parts=url.pathname.split('/').filter(Boolean),action=parts[2],method=request.method;
- if(action==='config'&&method==='GET'){const c=await osOne(db,'SELECT id,phone_number_id,business_account_id,display_phone,enabled,updated_at FROM crm_whatsapp_configs WHERE business_id=? LIMIT 1',bid);return osOut({success:true,config:c||{enabled:0}});}
+ if(action==='config'&&method==='GET'){const c=await osOne(db,'SELECT id,phone_number_id,business_account_id,display_phone,enabled,updated_at FROM crm_whatsapp_configs WHERE business_id=? LIMIT 1',bid);return osOut({success:true,config:c||{enabled:0},credentials_configured:!!(env.WHATSAPP_ACCESS_TOKEN&&env.WHATSAPP_API_VERSION),webhook_configured:!!(env.WHATSAPP_VERIFY_TOKEN&&env.WHATSAPP_APP_SECRET)});}
  if(action==='config'&&['POST','PUT'].includes(method)){const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const phone=osText(b.phone_number_id,80),waba=osText(b.business_account_id,80),display=osText(b.display_phone,40);if(!phone)return errorResponse('WhatsApp Phone Number ID is required.',400);const id=osId(),now=osNow();await db.prepare(`INSERT INTO crm_whatsapp_configs (id,business_id,phone_number_id,business_account_id,display_phone,enabled,updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(business_id) DO UPDATE SET phone_number_id=excluded.phone_number_id,business_account_id=excluded.business_account_id,display_phone=excluded.display_phone,enabled=excluded.enabled,updated_at=excluded.updated_at`).bind(id,bid,phone,waba,display,b.enabled?1:0,now).run();return osOut({success:true,config:await osOne(db,'SELECT id,phone_number_id,business_account_id,display_phone,enabled,updated_at FROM crm_whatsapp_configs WHERE business_id=?',bid)});}
  if(action==='messages'&&method==='GET'){const rows=await osList(db,'SELECT * FROM crm_whatsapp_messages WHERE business_id=? ORDER BY created_at DESC LIMIT 200',bid);return osOut({success:true,records:rows});}
  if(action==='send'&&method==='POST'){
-  const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);const to=osText(b.to,40).replace(/[^0-9]/g,''),body=osText(b.message,4000);if(!to||!body)return errorResponse('Recipient phone number and message are required.',400);
-  const cfg=await osOne(db,'SELECT phone_number_id,enabled FROM crm_whatsapp_configs WHERE business_id=?',bid);if(!cfg?.enabled)return errorResponse('Connect and enable your WhatsApp Business number first.',400);if(!env.WHATSAPP_ACCESS_TOKEN||!env.WHATSAPP_API_VERSION)return errorResponse('WhatsApp credentials are not configured. Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_API_VERSION as Worker secrets/variables.',503);
-  const resp=await fetch(`https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${encodeURIComponent(cfg.phone_number_id)}/messages`,{method:'POST',headers:{Authorization:`Bearer ${env.WHATSAPP_ACCESS_TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify({messaging_product:'whatsapp',recipient_type:'individual',to,type:'text',text:{preview_url:false,body}})});
-  const data=await resp.json().catch(()=>({}));if(!resp.ok){console.error('WhatsApp send failed',resp.status,data?.error?.code);return errorResponse(data?.error?.message||'WhatsApp message could not be sent.',502);}
-  const mid=osId();await db.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(mid,bid,null,data?.messages?.[0]?.id||null,'outbound',to,body,'sent',osNow()).run();return osOut({success:true,message:{id:mid,provider_id:data?.messages?.[0]?.id,status:'sent'}} ,201);
+  const b=await osBody(request);if(!b)return errorResponse('Request body must be valid JSON.',400);
+  const to=osText(b.to,40).replace(/[^0-9]/g,''),body=osText(b.message,4000),contactId=osText(b.contact_id,80)||null;
+  if(!to||!body)return errorResponse('Recipient phone number and message are required.',400);
+  if(contactId&&!(await osOne(db,'SELECT id FROM crm_contacts WHERE id=? AND business_id=?',contactId,bid)))return errorResponse('Selected contact does not belong to this business.',400);
+  const cfg=await osOne(db,'SELECT phone_number_id,enabled FROM crm_whatsapp_configs WHERE business_id=?',bid);
+  if(!cfg?.enabled)return errorResponse('Connect and enable your WhatsApp Business number first.',400);
+  if(!env.WHATSAPP_ACCESS_TOKEN||!env.WHATSAPP_API_VERSION)return errorResponse('WhatsApp credentials are not configured. Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_API_VERSION as Worker secrets/variables.',503);
+  let resp,data={};
+  try{
+   resp=await fetch(`https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${encodeURIComponent(cfg.phone_number_id)}/messages`,{method:'POST',headers:{Authorization:`Bearer ${env.WHATSAPP_ACCESS_TOKEN}`,'Content-Type':'application/json'},body:JSON.stringify({messaging_product:'whatsapp',recipient_type:'individual',to,type:'text',text:{preview_url:false,body}})});
+   data=await resp.json().catch(()=>({}));
+  }catch(e){
+   const mid=osId();await db.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(mid,bid,contactId,null,'outbound',to,body,'failed',osNow()).run();
+   return errorResponse('WhatsApp provider request failed: '+osText(e?.message||e,300),502,{message_id:mid});
+  }
+  if(!resp.ok){
+   const mid=osId();await db.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(mid,bid,contactId,null,'outbound',to,body,'failed',osNow()).run();
+   console.error('WhatsApp send failed',resp.status,data?.error?.code);
+   return errorResponse(data?.error?.message||'WhatsApp message could not be sent.',502,{message_id:mid});
+  }
+  const mid=osId(),providerId=data?.messages?.[0]?.id||null;
+  await db.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(mid,bid,contactId,providerId,'outbound',to,body,'sent',osNow()).run();
+  return osOut({success:true,message:{id:mid,provider_id:providerId,status:'sent'}},201);
  }
  return errorResponse('WhatsApp endpoint not found.',404);
 }
@@ -3782,14 +3809,22 @@ async function osAnalytics(db,bid){
  const [contacts,deals,tickets,msgs,runs]=await Promise.all([
   osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN record_type="Lead" THEN 1 ELSE 0 END) leads,SUM(CASE WHEN record_type="Customer" THEN 1 ELSE 0 END) customers FROM crm_contacts WHERE business_id=?',bid),
   osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN lower(stage) NOT IN ("won","lost") THEN 1 ELSE 0 END) open_count,SUM(CASE WHEN lower(stage)="won" THEN 1 ELSE 0 END) won_count,SUM(CASE WHEN lower(stage)="lost" THEN 1 ELSE 0 END) lost_count,SUM(CASE WHEN lower(stage)="won" THEN value_minor ELSE 0 END) won_minor,SUM(CASE WHEN lower(stage) NOT IN ("won","lost") THEN value_minor ELSE 0 END) open_minor FROM crm_deals WHERE business_id=?',bid),
-  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN status="Open" THEN 1 ELSE 0 END) open_count,SUM(CASE WHEN status="Resolved" THEN 1 ELSE 0 END) resolved_count FROM crm_support_tickets WHERE business_id=?',bid),
-  osOne(db,'SELECT COUNT(*) total FROM crm_whatsapp_messages WHERE business_id=?',bid),
-  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN status="success" THEN 1 ELSE 0 END) succeeded FROM crm_automation_runs WHERE business_id=?',bid)
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN status="Open" THEN 1 ELSE 0 END) open_count,SUM(CASE WHEN status="Resolved" THEN 1 ELSE 0 END) resolved_count,SUM(CASE WHEN status="Pending" THEN 1 ELSE 0 END) pending_count,SUM(CASE WHEN status="Closed" THEN 1 ELSE 0 END) closed_count FROM crm_support_tickets WHERE business_id=?',bid),
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN direction="inbound" THEN 1 ELSE 0 END) inbound,SUM(CASE WHEN direction="outbound" THEN 1 ELSE 0 END) outbound,SUM(CASE WHEN status="failed" THEN 1 ELSE 0 END) failed,SUM(CASE WHEN status="delivered" THEN 1 ELSE 0 END) delivered,SUM(CASE WHEN status="read" THEN 1 ELSE 0 END) read_count FROM crm_whatsapp_messages WHERE business_id=?',bid),
+  osOne(db,'SELECT COUNT(*) total,SUM(CASE WHEN status="success" THEN 1 ELSE 0 END) succeeded,SUM(CASE WHEN status="failed" THEN 1 ELSE 0 END) failed FROM crm_automation_runs WHERE business_id=?',bid)
  ]);
  const stages=await osList(db,'SELECT stage,COUNT(*) count,COALESCE(SUM(value_minor),0) value_minor FROM crm_deals WHERE business_id=? GROUP BY stage ORDER BY stage',bid);
  const recent=await osList(db,'SELECT substr(created_at,1,7) month,COUNT(*) count FROM crm_contacts WHERE business_id=? GROUP BY substr(created_at,1,7) ORDER BY month DESC LIMIT 6',bid).catch(()=>[]);
- return {success:true,metrics:{contacts:contacts?.total||0,leads:contacts?.leads||0,customers:contacts?.customers||0,deals:deals?.total||0,open_deals:deals?.open_count||0,won_deals:deals?.won_count||0,lost_deals:deals?.lost_count||0,won_minor:deals?.won_minor||0,open_minor:deals?.open_minor||0,support_tickets:tickets?.total||0,open_tickets:tickets?.open_count||0,resolved_tickets:tickets?.resolved_count||0,whatsapp_messages:msgs?.total||0,automation_runs:runs?.total||0,automation_succeeded:runs?.succeeded||0},deal_stages:stages,contact_trend:recent};
+ return {success:true,metrics:{
+  contacts:contacts?.total||0,leads:contacts?.leads||0,customers:contacts?.customers||0,
+  deals:deals?.total||0,open_deals:deals?.open_count||0,won_deals:deals?.won_count||0,lost_deals:deals?.lost_count||0,
+  won_minor:deals?.won_minor||0,open_minor:deals?.open_minor||0,
+  support_tickets:tickets?.total||0,open_tickets:tickets?.open_count||0,resolved_tickets:tickets?.resolved_count||0,pending_tickets:tickets?.pending_count||0,closed_tickets:tickets?.closed_count||0,
+  whatsapp_messages:msgs?.total||0,whatsapp_inbound:msgs?.inbound||0,whatsapp_outbound:msgs?.outbound||0,whatsapp_failed:msgs?.failed||0,whatsapp_delivered:msgs?.delivered||0,whatsapp_read:msgs?.read_count||0,
+  automation_runs:runs?.total||0,automation_succeeded:runs?.succeeded||0,automation_failed:runs?.failed||0
+ },deal_stages:stages,contact_trend:recent.reverse()};
 }
+
 async function osExecuteAutomationRule(db, bid, rule, eventData = {}) {
  const runId=osId(),start=osNow();let result={};
  try {
@@ -3943,7 +3978,9 @@ async function osWhatsAppWebhook(request,env){
  let payload;try{payload=JSON.parse(raw)}catch(_){return new Response('Invalid JSON',{status:400});}
  for(const entry of payload.entry||[])for(const change of entry.changes||[]){const value=change.value||{},phoneId=value.metadata?.phone_number_id;if(!phoneId)continue;const cfg=await env.CRM_DB.prepare('SELECT business_id FROM crm_whatsapp_configs WHERE phone_number_id=? AND enabled=1 LIMIT 1').bind(String(phoneId)).first();if(!cfg)continue;
   for(const msg of value.messages||[]){const from=osText(msg.from,40),body=osText(msg.text?.body||msg.button?.text||msg.interactive?.button_reply?.title||'[Non-text WhatsApp message]',4000);if(!from)continue;const existing=await env.CRM_DB.prepare('SELECT id FROM crm_contacts WHERE business_id=? AND phone IN (?,?) LIMIT 1').bind(cfg.business_id,from,'+'+from).first();let contactId=existing?.id||null;if(!contactId){contactId=osId();const profile=(value.contacts||[]).find(x=>x.wa_id===from)?.profile?.name||'';await env.CRM_DB.prepare("INSERT INTO crm_contacts (id,business_id,name,company,email,phone,record_type,source,notes) VALUES (?,?,?,?,?,?,?,?,?)").bind(contactId,cfg.business_id,osText(profile||from,120),'','','+'+from,'Lead','WhatsApp','Created from inbound WhatsApp message').run();await osRunAutomationEvent(env.CRM_DB,cfg.business_id,'new_contact',{contact_id:contactId,contact_name:profile||from,source:'WhatsApp'}).catch(e=>console.error('WhatsApp new_contact automation:',e));}
-   await env.CRM_DB.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(osId(),cfg.business_id,contactId,osText(msg.id,180),'inbound','+'+from,body,'received',new Date(Number(msg.timestamp||Date.now()/1000)*1000).toISOString()).run();
+   const providerMessageId=osText(msg.id,180);
+   const alreadyStored=providerMessageId?await env.CRM_DB.prepare('SELECT id FROM crm_whatsapp_messages WHERE business_id=? AND wa_message_id=? LIMIT 1').bind(cfg.business_id,providerMessageId).first():null;
+   if(!alreadyStored)await env.CRM_DB.prepare('INSERT INTO crm_whatsapp_messages (id,business_id,contact_id,wa_message_id,direction,phone,body,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(osId(),cfg.business_id,contactId,providerMessageId||null,'inbound','+'+from,body,'received',new Date(Number(msg.timestamp||Date.now()/1000)*1000).toISOString()).run();
   }
   for(const status of value.statuses||[]){await env.CRM_DB.prepare('UPDATE crm_whatsapp_messages SET status=? WHERE wa_message_id=? AND business_id=?').bind(osText(status.status,40),osText(status.id,180),cfg.business_id).run();}
  }
