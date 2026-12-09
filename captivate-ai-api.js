@@ -1,10 +1,10 @@
 /* =========================================================
    CAPTIVATE AI API
-   Version 9.2
-   Stable Core Engine + Business OS Automation Release 2
+   Version 10.0
+   Stable Core Engine + Business OS + Music OS + Platform Foundation
 ========================================================= */
 
-const API_VERSION = "9.3-business-os-completion";
+const API_VERSION = "10.0-music-os-platform-foundation";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -3987,6 +3987,157 @@ async function osWhatsAppWebhook(request,env){
  return new Response('EVENT_RECEIVED',{status:200});
 }
 
+
+/* =========================================================
+   CAPTIVATE MUSIC OS + PHASE 7 PLATFORM API
+   Additive release: all rows are scoped to authenticated business_id.
+   Distribution providers are recorded honestly; this API does not claim
+   to deliver music to DSPs until a real distributor API is configured.
+========================================================= */
+function musicNow(){return new Date().toISOString();}
+function musicJson(v){return JSON.stringify(v ?? {});}
+function musicParse(v,fallback={}){try{return v?JSON.parse(v):fallback;}catch(_){return fallback;}}
+async function musicBody(request){try{const b=await request.json();return b&&typeof b==='object'&&!Array.isArray(b)?b:null;}catch(_){return null;}}
+async function musicRows(db,sql,...args){const r=await db.prepare(sql).bind(...args).all();return r.results||[];}
+async function musicOne(db,sql,...args){return await db.prepare(sql).bind(...args).first();}
+function musicText(v,max=1000){return osText(v,max);}
+function musicInt(v,min=0,max=2147483647){const n=Number(v);return Number.isFinite(n)?Math.max(min,Math.min(max,Math.trunc(n))):0;}
+const MUSIC_COLLECTIONS={
+ artists:{table:'music_artists',fields:['name','stage_name','genre','country','bio'],required:['name']},
+ projects:{table:'music_projects',fields:['artist_id','title','project_type','status','notes'],required:['title']},
+ releases:{table:'music_releases',fields:['artist_id','project_id','title','release_type','status','release_date','upc','primary_genre','language','explicit','artwork_url','description','credits_json'],required:['title']},
+ campaigns:{table:'music_campaigns',fields:['release_id','name','objective','status','budget_minor','currency','start_date','end_date','audience','channels_json','copy_json'],required:['name']},
+ revenue:{table:'music_revenue_entries',fields:['release_id','source','amount_minor','currency','period_start','period_end','reference','notes'],required:['source']}
+};
+function musicNormalizeField(k,v){
+ if(['socials_json','credits_json','channels_json','copy_json','writers_json','metadata_json','public_config_json','notification_preferences_json'].includes(k))return typeof v==='string'?v:musicJson(v);
+ if(['explicit'].includes(k))return v?1:0;
+ if(['budget_minor','amount_minor','track_number','duration_seconds','streams','listeners','saves','playlist_adds','revenue_minor','units'].includes(k))return musicInt(v);
+ return musicText(v, k==='bio'||k==='description'||k==='notes'?5000: k==='artwork_url'||k==='audio_url'?1500:500);
+}
+async function musicList(db,bid,kind){const c=MUSIC_COLLECTIONS[kind];if(!c)return [];return await musicRows(db,`SELECT * FROM ${c.table} WHERE business_id=? ORDER BY updated_at DESC LIMIT 300`,bid);}
+async function musicSaveCollection(db,bid,kind,id,body,method){
+ const c=MUSIC_COLLECTIONS[kind];if(!c)return errorResponse('Music collection not found.',404);
+ const now=musicNow();
+ if(method==='POST'){
+  for(const f of c.required)if(!musicText(body[f],500))return errorResponse(`${f.replaceAll('_',' ')} is required.`,400);
+  const rowId=osId(),keys=c.fields.filter(k=>body[k]!==undefined);const cols=['id','business_id',...keys,'created_at','updated_at'];const vals=[rowId,bid,...keys.map(k=>musicNormalizeField(k,body[k])),now,now];
+  await db.prepare(`INSERT INTO ${c.table} (${cols.join(',')}) VALUES (${cols.map(()=>'?').join(',')})`).bind(...vals).run();
+  return osOut({success:true,record:await musicOne(db,`SELECT * FROM ${c.table} WHERE id=? AND business_id=?`,rowId,bid)},201);
+ }
+ if(method==='PUT'||method==='PATCH'){
+  if(!id)return errorResponse('Record ID is required.',400);const keys=c.fields.filter(k=>body[k]!==undefined);if(!keys.length)return errorResponse('No editable fields were supplied.',400);
+  const set=keys.map(k=>`${k}=?`).concat('updated_at=?');const vals=keys.map(k=>musicNormalizeField(k,body[k]));vals.push(now,id,bid);
+  const result=await db.prepare(`UPDATE ${c.table} SET ${set.join(',')} WHERE id=? AND business_id=?`).bind(...vals).run();
+  if(!(result.meta?.changes||0))return errorResponse('Record not found.',404);
+  return osOut({success:true,record:await musicOne(db,`SELECT * FROM ${c.table} WHERE id=? AND business_id=?`,id,bid)});
+ }
+ if(method==='DELETE'){
+  if(!id)return errorResponse('Record ID is required.',400);const result=await db.prepare(`DELETE FROM ${c.table} WHERE id=? AND business_id=?`).bind(id,bid).run();return (result.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse('Record not found.',404);
+ }
+ return errorResponse('Method not allowed.',405);
+}
+async function handleMusicRequest(request,env,url,auth){
+ const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,''),parts=path.split('/').filter(Boolean),resource=parts[1]||'',id=parts[2]||'',method=request.method;
+ try{
+  if(path==='/music/bootstrap'&&method==='GET'){
+   const [artists,projects,releases,campaigns,deliveries,analytics,revenue]=await Promise.all([
+    musicList(db,bid,'artists'),musicList(db,bid,'projects'),musicList(db,bid,'releases'),musicList(db,bid,'campaigns'),
+    musicRows(db,'SELECT * FROM music_distribution_deliveries WHERE business_id=? ORDER BY updated_at DESC LIMIT 100',bid),
+    musicRows(db,'SELECT * FROM music_analytics_daily WHERE business_id=? ORDER BY metric_date DESC LIMIT 250',bid),
+    musicList(db,bid,'revenue')]);
+   return osOut({success:true,version:API_VERSION,business:{id:bid,name:auth.business_name},records:{artists,projects,releases,campaigns,deliveries,analytics,revenue},counts:{artists:artists.length,projects:projects.length,releases:releases.length,campaigns:campaigns.length}});
+  }
+  if(resource==='releases'&&id&&parts[3]==='tracks'){
+   const release=await musicOne(db,'SELECT id FROM music_releases WHERE id=? AND business_id=?',id,bid);if(!release)return errorResponse('Release not found.',404);
+   if(method==='GET')return osOut({success:true,records:await musicRows(db,'SELECT * FROM music_tracks WHERE business_id=? AND release_id=? ORDER BY track_number',bid,id)});
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);
+   if(method==='POST'){
+    const title=musicText(b.title,250);if(!title)return errorResponse('Track title is required.',400);const tid=osId(),now=musicNow();
+    await db.prepare('INSERT INTO music_tracks (id,business_id,release_id,title,track_number,isrc,explicit,duration_seconds,audio_url,writers_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)').bind(tid,bid,id,title,musicInt(b.track_number,1,999)||1,musicText(b.isrc,40),b.explicit?1:0,b.duration_seconds?musicInt(b.duration_seconds,1,86400):null,musicText(b.audio_url,1500),musicJson(b.writers||[]),now,now).run();
+    return osOut({success:true,record:await musicOne(db,'SELECT * FROM music_tracks WHERE id=? AND business_id=?',tid,bid)},201);
+   }
+  }
+  if(['artists','projects','releases','campaigns','revenue'].includes(resource)){
+   if(method==='GET'&&!id)return osOut({success:true,records:await musicList(db,bid,resource)});
+   if(method==='POST'||method==='PUT'||method==='PATCH'||method==='DELETE')return await musicSaveCollection(db,bid,resource,id,await musicBody(request)||{},method);
+  }
+  if(resource==='releases'&&id&&parts[3]==='validate'&&method==='GET'){
+   const release=await musicOne(db,'SELECT * FROM music_releases WHERE id=? AND business_id=?',id,bid);if(!release)return errorResponse('Release not found.',404);
+   const tracks=await musicRows(db,'SELECT * FROM music_tracks WHERE business_id=? AND release_id=? ORDER BY track_number',bid,id);
+   const checks=[['Release title',!!release.title],['Artist assigned',!!release.artist_id],['Release date',!!release.release_date],['Primary genre',!!release.primary_genre],['Language',!!release.language],['Artwork URL',!!release.artwork_url],['At least one track',tracks.length>0],['Track ISRCs',tracks.length>0&&tracks.every(t=>!!t.isrc)],['UPC (if required by distributor)',!!release.upc]];
+   const missing=checks.filter(x=>!x[1]).map(x=>x[0]);return osOut({success:true,release_id:id,ready:missing.length===0,checks:checks.map(x=>({item:x[0],complete:x[1]})),missing,track_count:tracks.length,note:'Requirements differ by distributor and territory. This is a preparation checklist, not distributor approval.'});
+  }
+  if(resource==='distribution'){
+   if(method==='GET')return osOut({success:true,records:await musicRows(db,'SELECT * FROM music_distribution_deliveries WHERE business_id=? ORDER BY updated_at DESC LIMIT 300',bid)});
+   if(method==='PATCH'&&id){const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const allowed=['draft','submitted','accepted','rejected','delivered','live','takedown_requested','integration_required'];const status=musicText(b.status,40);if(status&&!allowed.includes(status))return errorResponse('Unsupported delivery status.',400);const r=await db.prepare('UPDATE music_distribution_deliveries SET status=COALESCE(?,status),external_release_id=COALESCE(?,external_release_id),submitted_at=COALESCE(?,submitted_at),notes=COALESCE(?,notes),last_synced_at=?,updated_at=? WHERE id=? AND business_id=?').bind(status||null,b.external_release_id?musicText(b.external_release_id,180):null,b.submitted_at?musicText(b.submitted_at,40):null,b.notes!==undefined?musicText(b.notes,1500):null,musicNow(),musicNow(),id,bid).run();return (r.meta?.changes||0)?osOut({success:true,record:await musicOne(db,'SELECT * FROM music_distribution_deliveries WHERE id=? AND business_id=?',id,bid)}):errorResponse('Delivery record not found.',404);}
+   if(method==='POST'){
+    const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);
+    const rel=await musicOne(db,'SELECT id FROM music_releases WHERE id=? AND business_id=?',musicText(b.release_id,80),bid);if(!rel)return errorResponse('Choose a release belonging to this business.',400);
+    const provider=musicText(b.distributor,120);if(!provider)return errorResponse('Distributor name is required.',400);const now=musicNow(),did=osId();
+    const status='integration_required';await db.prepare('INSERT INTO music_distribution_deliveries (id,business_id,release_id,distributor,status,notes,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)').bind(did,bid,rel.id,provider,status,musicText(b.notes,1500),musicJson({integrationState:'not_connected'}),now,now).run();
+    return osOut({success:true,record:await musicOne(db,'SELECT * FROM music_distribution_deliveries WHERE id=? AND business_id=?',did,bid),message:'Delivery request saved as a tracking record. No music has been sent to a distributor; an authorized distributor API connection is required.'},201);
+   }
+  }
+  if(resource==='analytics'){
+   if(method==='GET'){
+    const totals=await musicOne(db,'SELECT COALESCE(SUM(streams),0) streams,COALESCE(SUM(listeners),0) listeners,COALESCE(SUM(saves),0) saves,COALESCE(SUM(playlist_adds),0) playlist_adds,COUNT(*) data_points FROM music_analytics_daily WHERE business_id=?',bid);
+    const revenueByCurrency=await musicRows(db,'SELECT currency,COALESCE(SUM(revenue_minor),0) revenue_minor FROM music_analytics_daily WHERE business_id=? GROUP BY currency ORDER BY currency',bid);
+    const rows=await musicRows(db,'SELECT * FROM music_analytics_daily WHERE business_id=? ORDER BY metric_date DESC LIMIT 500',bid);return osOut({success:true,totals,revenueByCurrency,records:rows,note:'Analytics are based only on figures imported or entered into CAPTIVATE. Revenue is separated by currency; no DSP account is connected unless an integration is configured.'});
+   }
+   if(method==='POST'){
+    const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const rel=await musicOne(db,'SELECT id FROM music_releases WHERE id=? AND business_id=?',musicText(b.release_id,80),bid);if(!rel)return errorResponse('Choose a release belonging to this business.',400);
+    const platform=musicText(b.platform,100),date=musicText(b.metric_date,20);if(!platform||!/^\d{4}-\d{2}-\d{2}$/.test(date))return errorResponse('Platform and valid metric date (YYYY-MM-DD) are required.',400);
+    const now=musicNow(),aid=osId();await db.prepare(`INSERT INTO music_analytics_daily (id,business_id,release_id,platform,metric_date,streams,listeners,saves,playlist_adds,revenue_minor,currency,source_ref,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(business_id,release_id,platform,metric_date) DO UPDATE SET streams=excluded.streams,listeners=excluded.listeners,saves=excluded.saves,playlist_adds=excluded.playlist_adds,revenue_minor=excluded.revenue_minor,currency=excluded.currency,source_ref=excluded.source_ref,updated_at=excluded.updated_at`).bind(aid,bid,rel.id,platform,date,musicInt(b.streams),musicInt(b.listeners),musicInt(b.saves),musicInt(b.playlist_adds),musicInt(b.revenue_minor),musicText(b.currency||'NGN',8),musicText(b.source_ref,250),now,now).run();
+    return osOut({success:true,message:'Analytics record saved.',record:await musicOne(db,'SELECT * FROM music_analytics_daily WHERE business_id=? AND release_id=? AND platform=? AND metric_date=?',bid,rel.id,platform,date)},201);
+   }
+  }
+  if(resource==='ai'&&parts[2]==='release-kit'&&method==='POST'){
+   if(!env.AI)return errorResponse('Workers AI binding AI is missing.',503);const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const title=musicText(b.title,200);if(!title)return errorResponse('Release title is required.',400);
+   const prompt=`Create a practical independent music release preparation kit. Return structured JSON with: positioning, shortBio, longBio, releaseDescription, 5 socialCaptions, 3 pressAngles, pitchEmail, metadataChecklist, 30DayRollout. Do not claim distribution or playlist placement. Artist: ${musicText(b.artist,180)}. Title: ${title}. Genre: ${musicText(b.genre,120)}. Release type: ${musicText(b.release_type,40)}. Audience: ${musicText(b.audience,500)}. Story/context: ${musicText(b.context,1800)}.`;
+   const out=await runAI(env,'You are CAPTIVATE Music Release Strategist. Return accurate, practical JSON. Never promise streams, playlist placement, royalties or distribution.',prompt,4000,MODELS.TEXT);const raw=cleanResult(extractText(out));return osOut({success:true,model:MODELS.TEXT,kit:extractJsonObject(raw)||{text:raw}});
+  }
+  if(resource==='ai'&&parts[2]==='campaign-kit'&&method==='POST'){
+   if(!env.AI)return errorResponse('Workers AI binding AI is missing.',503);const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const title=musicText(b.release_title||b.name,200);if(!title)return errorResponse('Campaign or release name is required.',400);
+   const prompt=`Build a realistic 4-week music marketing campaign. Return JSON: objective, audienceSegments, weeklyPlan, channelPlan, 8ContentIdeas, 5Captions, emailAnnouncement, pressPitch, budgetAllocation, kpis, risks. Artist ${musicText(b.artist,180)}; release ${title}; genre ${musicText(b.genre,100)}; budget ${musicText(b.budget,80)}; target ${musicText(b.audience,500)}; platforms ${musicText(b.channels,300)}. Avoid guaranteed results or fake endorsements.`;
+   const out=await runAI(env,'You are CAPTIVATE Music Marketing Planner. Produce ethical, measurable independent-artist campaigns; no guarantees.',prompt,4000,MODELS.TEXT);const raw=cleanResult(extractText(out));return osOut({success:true,model:MODELS.TEXT,kit:extractJsonObject(raw)||{text:raw}});
+  }
+  return errorResponse('Music OS endpoint not found.',404);
+ }catch(e){console.error('CAPTIVATE Music OS error:',e);return errorResponse('Music OS request failed. Check Worker logs and confirm migration 0003 is applied.',500);}
+}
+async function handlePlatformRequest(request,env,url,auth){
+ const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,'');
+ try{
+  if(path==='/platform/bootstrap'&&request.method==='GET'){
+   const settings=await musicOne(db,'SELECT * FROM platform_settings WHERE business_id=?',bid);
+   const integrations=await musicRows(db,'SELECT id,provider,category,display_name,status,last_checked_at,created_at,updated_at FROM platform_integrations WHERE business_id=? ORDER BY category,display_name',bid);
+   const usage=await musicOne(db,"SELECT COALESCE(SUM(units),0) units,COUNT(*) events FROM platform_usage_ledger WHERE business_id=? AND created_at>=datetime('now','start of month')",bid);
+   const business=await musicOne(db,'SELECT id,name FROM businesses WHERE id=?',bid);
+   return osOut({success:true,business,settings:settings||{timezone:'Africa/Lagos',brand_name:auth.business_name,notification_preferences_json:'{}'},integrations,usage:usage||{units:0,events:0},capabilities:{accounts:'Existing owner authentication enabled',roles:'Single owner account; staff roles not yet enabled',billing:'Payment checkout not connected',credits:'Usage ledger foundation installed; existing AI calls are not yet metered',secrets:'Provider secrets must be stored as Cloudflare Worker secrets, never in browser storage.'}});
+  }
+  if(path==='/platform/settings'&&['PUT','PATCH'].includes(request.method)){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const brand=musicText(b.brand_name||auth.business_name,120),tz=musicText(b.timezone||'Africa/Lagos',80);const prefs=musicJson(b.notification_preferences||{}),now=musicNow();
+   await db.prepare('INSERT INTO platform_settings (business_id,timezone,brand_name,notification_preferences_json,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(business_id) DO UPDATE SET timezone=excluded.timezone,brand_name=excluded.brand_name,notification_preferences_json=excluded.notification_preferences_json,updated_at=excluded.updated_at').bind(bid,tz,brand,prefs,now).run();return osOut({success:true,settings:await musicOne(db,'SELECT * FROM platform_settings WHERE business_id=?',bid)});
+  }
+  if(path==='/platform/integrations'&&request.method==='POST'){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const provider=musicText(b.provider,80).toLowerCase().replace(/[^a-z0-9_-]/g,'');const name=musicText(b.display_name,120),category=musicText(b.category,60);if(!provider||!name||!category)return errorResponse('Provider, display name and category are required.',400);const now=musicNow(),id=osId();
+   await db.prepare('INSERT INTO platform_integrations (id,business_id,provider,category,display_name,status,public_config_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(business_id,provider) DO UPDATE SET category=excluded.category,display_name=excluded.display_name,status=excluded.status,public_config_json=excluded.public_config_json,updated_at=excluded.updated_at').bind(id,bid,provider,category,name,musicText(b.status||'not_connected',40),musicJson(b.public_config||{}),now,now).run();return osOut({success:true,message:'Integration record saved. This does not authenticate with the provider or store private credentials.',record:await musicOne(db,'SELECT id,provider,category,display_name,status,last_checked_at,created_at,updated_at FROM platform_integrations WHERE business_id=? AND provider=?',bid,provider)},201);
+  }
+  if(path.startsWith('/platform/integrations/')&&['PATCH','PUT','DELETE'].includes(request.method)){
+   const id=decodeURIComponent(path.split('/').pop());if(request.method==='DELETE'){const r=await db.prepare('DELETE FROM platform_integrations WHERE id=? AND business_id=?').bind(id,bid).run();return (r.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse('Integration record not found.',404);}
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const status=musicText(b.status,40);if(!['not_connected','pending','connected','error'].includes(status))return errorResponse('Unsupported integration status.',400);const r=await db.prepare('UPDATE platform_integrations SET status=?,last_checked_at=?,updated_at=? WHERE id=? AND business_id=?').bind(status,musicNow(),musicNow(),id,bid).run();return (r.meta?.changes||0)?osOut({success:true}):errorResponse('Integration record not found.',404);
+  }
+  if(path==='/platform/usage'&&request.method==='GET'){
+   const rows=await musicRows(db,'SELECT service,unit_label,SUM(units) units,COUNT(*) events,MAX(created_at) last_used FROM platform_usage_ledger WHERE business_id=? GROUP BY service,unit_label ORDER BY service',bid);return osOut({success:true,records:rows,note:'This ledger currently records only explicit platform usage events. It is not yet a complete meter for every existing AI tool.'});
+  }
+  if(path==='/platform/usage'&&request.method==='POST'){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const service=musicText(b.service,80);if(!service)return errorResponse('Service is required.',400);const id=osId();await db.prepare('INSERT INTO platform_usage_ledger (id,business_id,service,units,unit_label,status,reference,created_at) VALUES (?,?,?,?,?,?,?,?)').bind(id,bid,service,musicInt(b.units,1,100000),musicText(b.unit_label||'request',40),musicText(b.status||'recorded',30),musicText(b.reference,180),musicNow()).run();return osOut({success:true,record:await musicOne(db,'SELECT * FROM platform_usage_ledger WHERE id=? AND business_id=?',id,bid)},201);
+  }
+  return errorResponse('Platform endpoint not found.',404);
+ }catch(e){console.error('CAPTIVATE platform API error:',e);return errorResponse('Platform request failed. Confirm migration 0003 is applied.',500);}
+}
+
+
 /* =========================================================
    WORKER
 ========================================================= */
@@ -4021,6 +4172,18 @@ export default {
       const requestUrl = new URL(request.url);
       const requestPath = requestUrl.pathname.replace(/\/+$/, "");
       if (requestPath === "/webhooks/whatsapp") return await osWhatsAppWebhook(request,env);
+      if (requestPath === "/music" || requestPath.startsWith("/music/")) {
+        if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
+        const auth = await crmGetAuthContext(request,env.CRM_DB);
+        if (!auth) return crmAuthError("Sign in to access Music OS.");
+        return await handleMusicRequest(request,env,requestUrl,auth);
+      }
+      if (requestPath === "/platform" || requestPath.startsWith("/platform/")) {
+        if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
+        const auth = await crmGetAuthContext(request,env.CRM_DB);
+        if (!auth) return crmAuthError("Sign in to access Platform Center.");
+        return await handlePlatformRequest(request,env,requestUrl,auth);
+      }
       if (requestPath === "/auth/register" && request.method === "POST") return await crmAuthRegister(request,env);
       if (requestPath === "/auth/login" && request.method === "POST") return await crmAuthLogin(request,env);
       if (requestPath.startsWith("/auth/") && !["/auth/me","/auth/logout"].includes(requestPath)) return errorResponse("Authentication endpoint not found.",404);
@@ -4083,6 +4246,8 @@ export default {
           tools: SUPPORTED_TOOLS,
 
           capabilities: {
+            musicOs: { available: true, requiresAuthentication: true, requiresMigration: "0003_music_os_platform_launch.sql" },
+            platformCenter: { available: true, requiresAuthentication: true, requiresMigration: "0003_music_os_platform_launch.sql" },
             text: { available: true, model: MODELS.TEXT },
             code: { available: true, model: MODELS.CODE },
             websiteBuilder: { available: true, model: MODELS.CODE, mode: "structured-blueprint" },
