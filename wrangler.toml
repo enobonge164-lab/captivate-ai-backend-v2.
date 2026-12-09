@@ -1,4 +1,4 @@
-name = "captivate-ai-backend-v2"
+name = 'captivate-ai-api'
 main = "captivate-ai-api.js"
 compatibility_date = "2026-10-25"
 workers_dev = true
