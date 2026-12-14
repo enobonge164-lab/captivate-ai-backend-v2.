@@ -4,7 +4,7 @@
    Stable Core Engine + Business OS + Music OS + Platform Foundation
 ========================================================= */
 
-const API_VERSION = "10.3-apprentice-academy-artisan-integration";
+const API_VERSION = "10.4-apprentice-academy-multimedia";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -4514,18 +4514,51 @@ async function academySave(db,bid,kind,id,body,method){
   }
   if(method==="DELETE"){
     if(!id)return errorResponse("Record ID is required.",400);
+    if(kind==="lessons")await db.prepare("DELETE FROM academy_lesson_media WHERE lesson_id=? AND business_id=?").bind(id,bid).run();
     const result=await db.prepare(`DELETE FROM ${cfg.table} WHERE id=? AND business_id=?`).bind(id,bid).run();
     return (result.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse("Record not found.",404);
   }
   return errorResponse("Method not allowed.",405);
 }
+function academyHttpsUrl(value){
+  try{const u=new URL(String(value||""));if(u.protocol!=="https:"||u.username||u.password)return null;return u.href;}catch(_){return null;}
+}
 async function handleAcademyRequest(request,env,url,auth){
   const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,"");
   try{
+    // Lesson media is stored as metadata in D1. The actual image/video remains at its HTTPS host.
+    const lessonMedia=path.match(/^\/academy\/lessons\/([^/]+)\/media$/);
+    if(lessonMedia){
+      const lessonId=decodeURIComponent(lessonMedia[1]);
+      const lesson=await osOne(db,"SELECT id FROM academy_lessons WHERE id=? AND business_id=?",lessonId,bid);
+      if(!lesson)return errorResponse("Lesson does not belong to this workspace.",404);
+      if(request.method==="GET"){
+        const records=await osList(db,"SELECT * FROM academy_lesson_media WHERE business_id=? AND lesson_id=? ORDER BY position ASC,created_at ASC",bid,lessonId);
+        return osOut({success:true,records});
+      }
+      if(request.method==="POST"){
+        const body=await osBody(request)||{},type=String(body.media_type||"").toLowerCase();
+        const title=cleanText(body.title||"",180),mediaUrl=academyHttpsUrl(body.media_url);
+        if(!["image","video"].includes(type))return errorResponse("Media type must be image or video.",400);
+        if(!title||!mediaUrl)return errorResponse("A title and valid HTTPS media URL are required.",400);
+        const id=crypto.randomUUID(),now=osNow();
+        await db.prepare("INSERT INTO academy_lesson_media (id,business_id,lesson_id,media_type,title,media_url,caption,alt_text,position,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+          .bind(id,bid,lessonId,type,title,mediaUrl,cleanText(body.caption||"",1500),cleanText(body.alt_text||"",300),(Number.isFinite(Number(body.position))?Math.max(0,Math.min(10000,Math.round(Number(body.position)))):0),now,now).run();
+        return osOut({success:true,record:await osOne(db,"SELECT * FROM academy_lesson_media WHERE id=? AND business_id=?",id,bid)},201);
+      }
+      return errorResponse("Method not allowed.",405);
+    }
+    const mediaDelete=path.match(/^\/academy\/media\/([^/]+)$/);
+    if(mediaDelete&&request.method==="DELETE"){
+      const id=decodeURIComponent(mediaDelete[1]);
+      const result=await db.prepare("DELETE FROM academy_lesson_media WHERE id=? AND business_id=?").bind(id,bid).run();
+      return (result.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse("Lesson media not found.",404);
+    }
     if(path==="/academy/bootstrap"&&request.method==="GET"){
       const records={};await Promise.all(Object.entries(ACADEMY_COLLECTIONS).map(async([name,cfg])=>{records[name]=await osList(db,`SELECT * FROM ${cfg.table} WHERE business_id=? ORDER BY created_at DESC LIMIT 500`,bid);}));
+      records.lesson_media=await osList(db,"SELECT * FROM academy_lesson_media WHERE business_id=? ORDER BY position ASC,created_at ASC LIMIT 1000",bid);
       records.tutor_messages=await osList(db,"SELECT id,student_id,course_id,role,content,created_at FROM academy_tutor_messages WHERE business_id=? ORDER BY created_at DESC LIMIT 100",bid);
-      return osOut({success:true,version:"apprentice-academy-1.0",business:{id:bid,name:auth.business_name},records,totals:{courses:records.courses.length,students:records.students.length,lessons:records.lessons.length,enrollments:records.enrollments.length,assessments:records.assessments.length,attempts:records.attempts.length,skills:records.skills.length},capabilities:{database:"D1 persistent records",authentication:"Existing CAPTIVATE Business OS session",aiTutor:!!env.AI,certificates:"Skill Passport records; certificate PDF rendering is a later enhancement"}});
+      return osOut({success:true,version:"apprentice-academy-1.1-multimedia",business:{id:bid,name:auth.business_name},records,totals:{courses:records.courses.length,students:records.students.length,lessons:records.lessons.length,lesson_media:records.lesson_media.length,enrollments:records.enrollments.length,assessments:records.assessments.length,attempts:records.attempts.length,skills:records.skills.length},capabilities:{database:"D1 persistent records",authentication:"Existing CAPTIVATE Business OS session",aiTutor:!!env.AI,lessonMedia:"HTTPS image and video links",directUploads:"Requires a configured Cloudflare R2 bucket; external media URLs work without R2",certificates:"Skill Passport records; certificate PDF rendering is a later enhancement"}});
     }
     if(path==="/academy/graduate-to-artisan"&&request.method==="POST"){
       const body=await osBody(request)||{},studentId=String(body.student_id||""),trade=cleanText(body.trade||"",180);
@@ -4581,7 +4614,7 @@ async function handleAcademyRequest(request,env,url,auth){
       if(["POST","PATCH","PUT","DELETE"].includes(request.method))return await academySave(db,bid,kind,id,await osBody(request)||{},request.method);
     }
     return errorResponse("Apprentice Academy endpoint not found.",404);
-  }catch(e){console.error("CAPTIVATE Apprentice Academy API error:",e);return errorResponse("Apprentice Academy request failed. Confirm migration 0006_apprentice_academy.sql is applied and check Worker logs.",500);}
+  }catch(e){console.error("CAPTIVATE Apprentice Academy API error:",e);return errorResponse("Apprentice Academy request failed. Confirm migrations 0006_apprentice_academy.sql and 0007_academy_lesson_media.sql are applied and check Worker logs.",500);}
 }
 
 
