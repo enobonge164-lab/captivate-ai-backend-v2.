@@ -4,7 +4,7 @@
    Stable Core Engine + Business OS + Music OS + Platform Foundation
 ========================================================= */
 
-const API_VERSION = "10.2-artisan-os";
+const API_VERSION = "10.3-apprentice-academy-artisan-integration";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -4459,6 +4459,133 @@ async function handleArtisanRequest(request,env,url,auth){
 
 
 /* =========================================================
+   CAPTIVATE APPRENTICE ACADEMY — AUTHENTICATED D1 API
+   Requires migration 0006_apprentice_academy.sql.
+   All records are isolated by authenticated business_id.
+========================================================= */
+const ACADEMY_COLLECTIONS = {
+  courses:{table:"academy_courses",fields:["title","category","level","description","status","instructor_name","duration_hours","price_minor","currency","thumbnail_url","learning_outcomes_json"],required:["title"]},
+  students:{table:"academy_students",fields:["full_name","email","phone","location","headline","bio"],required:["full_name"]},
+  lessons:{table:"academy_lessons",fields:["course_id","title","content","lesson_type","position","resource_url","duration_minutes"],required:["course_id","title"]},
+  enrollments:{table:"academy_enrollments",fields:["course_id","student_id","status","enrolled_at","completed_at","progress_percent"],required:["course_id","student_id"]},
+  assessments:{table:"academy_assessments",fields:["course_id","title","description","questions_json","pass_mark","attempt_limit","status"],required:["course_id","title"]},
+  attempts:{table:"academy_attempts",fields:["assessment_id","student_id","answers_json","score","passed","submitted_at"],required:["assessment_id","student_id"]},
+  skills:{table:"academy_skill_passports",fields:["student_id","skill_name","proficiency","description","evidence_url","verification_status","issued_at"],required:["student_id","skill_name"]}
+};
+const ACADEMY_RELATIONS={course_id:"academy_courses",student_id:"academy_students",assessment_id:"academy_assessments"};
+const ACADEMY_NUMERIC=new Set(["duration_hours","price_minor","position","duration_minutes","progress_percent","pass_mark","attempt_limit","score"]);
+const ACADEMY_JSON=new Set(["learning_outcomes_json","questions_json","answers_json"]);
+const ACADEMY_BOOL=new Set(["passed"]);
+function academyValue(k,v){
+  if(ACADEMY_JSON.has(k)){if(typeof v==="string"){try{JSON.parse(v);return v;}catch(_){return "[]";}}try{return JSON.stringify(v??[]);}catch(_){return "[]";}}
+  if(ACADEMY_NUMERIC.has(k)){const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(1000000000,Math.round(n))):0;}
+  if(ACADEMY_BOOL.has(k))return v===true||v===1||v==="1"?1:0;
+  const max=["description","content","bio"].includes(k)?12000:(["email","thumbnail_url","resource_url","evidence_url"].includes(k)?600:1800);
+  return cleanText(v??"",max);
+}
+async function academyBelongs(db,table,id,bid){
+  if(!id)return false;
+  const allowed=new Set(Object.values(ACADEMY_COLLECTIONS).map(x=>x.table));
+  if(!allowed.has(table))return false;
+  return !!(await db.prepare(`SELECT id FROM ${table} WHERE id=? AND business_id=?`).bind(id,bid).first());
+}
+async function academySave(db,bid,kind,id,body,method){
+  const cfg=ACADEMY_COLLECTIONS[kind];if(!cfg)return errorResponse("Academy collection not found.",404);
+  const now=osNow();
+  if(method==="POST"){
+    for(const f of cfg.required){if(!cleanText(body[f]??"",1000))return errorResponse(`${f.replaceAll("_"," ")} is required.`,400);}
+    for(const [field,table] of Object.entries(ACADEMY_RELATIONS)){if(body[field]&&!await academyBelongs(db,table,String(body[field]),bid))return errorResponse(`Selected ${field.replaceAll("_"," ")} does not belong to this workspace.`,400);}
+    if(kind==="enrollments"){
+      const exists=await db.prepare("SELECT id FROM academy_enrollments WHERE business_id=? AND course_id=? AND student_id=?").bind(bid,body.course_id,body.student_id).first();
+      if(exists)return errorResponse("This student is already enrolled in the selected course.",409);
+    }
+    const rid=crypto.randomUUID(),keys=cfg.fields.filter(k=>body[k]!==undefined);
+    const cols=["id","business_id",...keys,"created_at","updated_at"],vals=[rid,bid,...keys.map(k=>academyValue(k,body[k])),now,now];
+    await db.prepare(`INSERT INTO ${cfg.table} (${cols.join(",")}) VALUES (${cols.map(()=>"?").join(",")})`).bind(...vals).run();
+    return osOut({success:true,record:await db.prepare(`SELECT * FROM ${cfg.table} WHERE id=? AND business_id=?`).bind(rid,bid).first()},201);
+  }
+  if(method==="PATCH"||method==="PUT"){
+    if(!id)return errorResponse("Record ID is required.",400);
+    const keys=cfg.fields.filter(k=>body[k]!==undefined);if(!keys.length)return errorResponse("No editable fields supplied.",400);
+    for(const [field,table] of Object.entries(ACADEMY_RELATIONS)){if(body[field]&&!await academyBelongs(db,table,String(body[field]),bid))return errorResponse(`Selected ${field.replaceAll("_"," ")} does not belong to this workspace.`,400);}
+    const result=await db.prepare(`UPDATE ${cfg.table} SET ${keys.map(k=>`${k}=?`).join(",")},updated_at=? WHERE id=? AND business_id=?`).bind(...keys.map(k=>academyValue(k,body[k])),now,id,bid).run();
+    if(!(result.meta?.changes||0))return errorResponse("Record not found.",404);
+    return osOut({success:true,record:await db.prepare(`SELECT * FROM ${cfg.table} WHERE id=? AND business_id=?`).bind(id,bid).first()});
+  }
+  if(method==="DELETE"){
+    if(!id)return errorResponse("Record ID is required.",400);
+    const result=await db.prepare(`DELETE FROM ${cfg.table} WHERE id=? AND business_id=?`).bind(id,bid).run();
+    return (result.meta?.changes||0)?osOut({success:true,deleted:id}):errorResponse("Record not found.",404);
+  }
+  return errorResponse("Method not allowed.",405);
+}
+async function handleAcademyRequest(request,env,url,auth){
+  const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,"");
+  try{
+    if(path==="/academy/bootstrap"&&request.method==="GET"){
+      const records={};await Promise.all(Object.entries(ACADEMY_COLLECTIONS).map(async([name,cfg])=>{records[name]=await osList(db,`SELECT * FROM ${cfg.table} WHERE business_id=? ORDER BY created_at DESC LIMIT 500`,bid);}));
+      records.tutor_messages=await osList(db,"SELECT id,student_id,course_id,role,content,created_at FROM academy_tutor_messages WHERE business_id=? ORDER BY created_at DESC LIMIT 100",bid);
+      return osOut({success:true,version:"apprentice-academy-1.0",business:{id:bid,name:auth.business_name},records,totals:{courses:records.courses.length,students:records.students.length,lessons:records.lessons.length,enrollments:records.enrollments.length,assessments:records.assessments.length,attempts:records.attempts.length,skills:records.skills.length},capabilities:{database:"D1 persistent records",authentication:"Existing CAPTIVATE Business OS session",aiTutor:!!env.AI,certificates:"Skill Passport records; certificate PDF rendering is a later enhancement"}});
+    }
+    if(path==="/academy/graduate-to-artisan"&&request.method==="POST"){
+      const body=await osBody(request)||{},studentId=String(body.student_id||""),trade=cleanText(body.trade||"",180);
+      if(!studentId||!trade)return errorResponse("Student and artisan trade are required.",400);
+      const student=await osOne(db,"SELECT * FROM academy_students WHERE id=? AND business_id=?",studentId,bid);
+      if(!student)return errorResponse("Student does not belong to this workspace.",404);
+      if(student.email){const existing=await osOne(db,"SELECT id FROM artisan_profiles WHERE business_id=? AND email=?",bid,student.email);if(existing)return errorResponse("An Artisan OS profile already uses this student email.",409);}
+      const skills=await osList(db,"SELECT * FROM academy_skill_passports WHERE business_id=? AND student_id=?",bid,studentId);
+      const artisanId=crypto.randomUUID(),now=osNow();
+      const statements=[db.prepare("INSERT INTO artisan_profiles (id,business_id,full_name,trade,specialty,phone,email,location,years_experience,bio,verification_status,availability,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(artisanId,bid,student.full_name,trade,cleanText(body.specialty||"",180),student.phone,student.email,student.location,0,student.bio,"unverified","available",now,now)];
+      for(const skill of skills){statements.push(db.prepare("INSERT INTO artisan_skills (id,business_id,artisan_id,skill_name,proficiency,years_experience,evidence_url,verified,notes,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(),bid,artisanId,skill.skill_name,skill.proficiency||"beginner",0,skill.evidence_url,skill.verification_status==="verified"?1:0,skill.description||"Imported from Apprentice Academy Skill Passport",now,now));}
+      await db.batch(statements);
+      return osOut({success:true,artisan:await osOne(db,"SELECT * FROM artisan_profiles WHERE id=? AND business_id=?",artisanId,bid),importedSkills:skills.length,message:"Graduate profile created in Artisan OS and Academy skills copied."},201);
+    }
+    if(path==="/academy/tutor"&&request.method==="POST"){
+      if(!env.AI)return errorResponse("Workers AI binding AI is not configured.",503);
+      const body=await osBody(request)||{},question=cleanText(body.question||body.message||"",5000);
+      if(!question)return errorResponse("Ask the AI tutor a question first.",400);
+      const studentId=body.student_id?String(body.student_id):null,courseId=body.course_id?String(body.course_id):null;
+      if(studentId&&!await academyBelongs(db,"academy_students",studentId,bid))return errorResponse("Student does not belong to this workspace.",400);
+      if(courseId&&!await academyBelongs(db,"academy_courses",courseId,bid))return errorResponse("Course does not belong to this workspace.",400);
+      const course=courseId?await osOne(db,"SELECT title,description FROM academy_courses WHERE id=? AND business_id=?",courseId,bid):null;
+      const tutorPrompt=`You are the CAPTIVATE Apprentice Academy AI Tutor. Teach clearly, patiently and step by step. Adapt explanations for beginners unless the learner indicates advanced knowledge. Encourage understanding with examples and short practice questions. Do not claim a learner has passed an assessment or earned a credential. If a question asks for unsafe or dishonest actions, redirect to safe learning.\nCourse context: ${course?course.title+" — "+course.description:"General learning"}.`;
+      const answer=cleanText(extractText(await runAI(env,tutorPrompt,question,2500,MODELS.TEXT))||"I could not generate a tutor response. Please try again.",10000);
+      const now=osNow();
+      await db.batch([
+        db.prepare("INSERT INTO academy_tutor_messages (id,business_id,student_id,course_id,role,content,model,created_at) VALUES (?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(),bid,studentId,courseId,"user",question,MODELS.TEXT,now),
+        db.prepare("INSERT INTO academy_tutor_messages (id,business_id,student_id,course_id,role,content,model,created_at) VALUES (?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(),bid,studentId,courseId,"assistant",answer,MODELS.TEXT,now)
+      ]);
+      return osOut({success:true,answer,model:MODELS.TEXT,billingPath:"standard-workers-ai"});
+    }
+    const submit=path.match(/^\/academy\/assessments\/([^/]+)\/submit$/);
+    if(submit&&request.method==="POST"){
+      const assessmentId=decodeURIComponent(submit[1]),body=await osBody(request)||{},studentId=String(body.student_id||"");
+      if(!studentId||!await academyBelongs(db,"academy_students",studentId,bid))return errorResponse("Select a valid student profile.",400);
+      const assessment=await osOne(db,"SELECT * FROM academy_assessments WHERE id=? AND business_id=?",assessmentId,bid);if(!assessment)return errorResponse("Assessment not found.",404);
+      let questions;try{questions=JSON.parse(assessment.questions_json||"[]");}catch(_){return errorResponse("Assessment question data is invalid JSON.",400);}
+      const answers=Array.isArray(body.answers)?body.answers:[];
+      if(!Array.isArray(questions)||!questions.length)return errorResponse("This assessment has no questions.",400);
+      const attemptCount=await osOne(db,"SELECT COUNT(*) AS total FROM academy_attempts WHERE business_id=? AND assessment_id=? AND student_id=?",bid,assessmentId,studentId);
+      if(Number(assessment.attempt_limit||0)>0&&Number(attemptCount?.total||0)>=Number(assessment.attempt_limit))return errorResponse("This student has reached the assessment attempt limit.",409);
+      let correct=0;const answerMap=new Map(answers.map(a=>[String(a.question_id??a.index),String(a.answer??"")]));
+      questions.forEach((q,i)=>{const got=answerMap.get(String(q.id??i));if(got!==undefined&&got===String(q.correct_answer??q.correctAnswer??""))correct++;});
+      const score=Math.round(correct/questions.length*100),passed=score>=Number(assessment.pass_mark||70),now=osNow(),id=crypto.randomUUID();
+      await db.prepare("INSERT INTO academy_attempts (id,business_id,assessment_id,student_id,answers_json,score,passed,submitted_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(id,bid,assessmentId,studentId,JSON.stringify(answers),score,passed?1:0,now,now,now).run();
+      return osOut({success:true,attempt:await osOne(db,"SELECT * FROM academy_attempts WHERE id=? AND business_id=?",id,bid),correct,total:questions.length,score,passed});
+    }
+    const match=path.match(/^\/academy\/(courses|students|lessons|enrollments|assessments|attempts|skills)(?:\/([^/]+))?$/);
+    if(match){const kind=match[1],id=match[2]?decodeURIComponent(match[2]):null,cfg=ACADEMY_COLLECTIONS[kind];
+      if(request.method==="GET"&&!id)return osOut({success:true,records:await osList(db,`SELECT * FROM ${cfg.table} WHERE business_id=? ORDER BY created_at DESC LIMIT 500`,bid)});
+      if(request.method==="GET"&&id){const record=await osOne(db,`SELECT * FROM ${cfg.table} WHERE id=? AND business_id=?`,id,bid);return record?osOut({success:true,record}):errorResponse("Record not found.",404);}
+      if(kind==="attempts"&&["POST","PATCH","PUT"].includes(request.method))return errorResponse("Assessment attempts and scores are system-generated. Submit through /academy/assessments/{id}/submit.",405);
+      if(["POST","PATCH","PUT","DELETE"].includes(request.method))return await academySave(db,bid,kind,id,await osBody(request)||{},request.method);
+    }
+    return errorResponse("Apprentice Academy endpoint not found.",404);
+  }catch(e){console.error("CAPTIVATE Apprentice Academy API error:",e);return errorResponse("Apprentice Academy request failed. Confirm migration 0006_apprentice_academy.sql is applied and check Worker logs.",500);}
+}
+
+
+/* =========================================================
    WORKER
 ========================================================= */
 
@@ -4492,6 +4619,12 @@ export default {
       const requestUrl = new URL(request.url);
       const requestPath = requestUrl.pathname.replace(/\/+$/, "");
       if (requestPath === "/webhooks/whatsapp") return await osWhatsAppWebhook(request,env);
+      if (requestPath === "/academy" || requestPath.startsWith("/academy/")) {
+        if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
+        const auth = await crmGetAuthContext(request,env.CRM_DB);
+        if (!auth) return crmAuthError("Sign in to access Apprentice Academy.");
+        return await handleAcademyRequest(request,env,requestUrl,auth);
+      }
       if (requestPath === "/artisan" || requestPath.startsWith("/artisan/")) {
         if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
         const auth = await crmGetAuthContext(request,env.CRM_DB);
@@ -4578,6 +4711,7 @@ export default {
           tools: SUPPORTED_TOOLS,
 
           capabilities: {
+            apprenticeAcademy: { available: true, requiresAuthentication: true, requiresMigration: "0006_apprentice_academy.sql", aiTutor: !!env.AI },
             artisanOs: { available: true, requiresAuthentication: true, requiresMigration: "0005_artisan_os.sql" },
             musicOs: { available: true, requiresAuthentication: true, requiresMigration: "0003_music_os_platform_launch.sql" },
             platformCenter: { available: true, requiresAuthentication: true, requiresMigration: "0003_music_os_platform_launch.sql" },
