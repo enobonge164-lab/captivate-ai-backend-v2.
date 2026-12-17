@@ -4,7 +4,7 @@
    Stable Core Engine + Business OS + Music OS + Social Media OS + Platform Foundation
 ========================================================= */
 
-const API_VERSION = "11.0-social-media-os";
+const API_VERSION = "12.0-forex-intelligence";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -4702,6 +4702,99 @@ async function handleAcademyRequest(request,env,url,auth){
 
 
 /* =========================================================
+   CAPTIVATE FOREX INTELLIGENCE & TRADING STUDIO
+   Authenticated, business-scoped D1 research and paper-trading API.
+   Live quotes/candles require Twelve Data credentials:
+   FOREX_DATA_PROVIDER=twelvedata and FOREX_DATA_API_KEY secret.
+   This module does not execute real-money trades.
+========================================================= */
+function forexNow(){return new Date().toISOString();}
+function forexText(v,max=2000){return String(v??"").replace(/[<>]/g,"").trim().slice(0,max);}
+function forexNum(v,min=-1e12,max=1e12){const n=Number(v);return Number.isFinite(n)?Math.min(max,Math.max(min,n)):null;}
+async function forexBody(request){try{const b=await request.json();return b&&typeof b==="object"&&!Array.isArray(b)?b:null;}catch(_){return null;}}
+async function forexRows(db,sql,...args){const r=await db.prepare(sql).bind(...args).all();return r.results||[];}
+async function forexOne(db,sql,...args){return db.prepare(sql).bind(...args).first();}
+function forexOut(data,status=200){return osOut({version:API_VERSION,...data},status);}
+function forexSymbol(v){const s=String(v||"EUR/USD").toUpperCase().replace(/[^A-Z0-9/]/g,"");return /^[A-Z]{3}\/[A-Z]{3}$/.test(s)?s:null;}
+function forexInterval(v){return ["1min","5min","15min","30min","1h","4h","1day","1week"].includes(v)?v:"1h";}
+function forexIndicators(candles){
+ const closes=candles.map(x=>x.close),sma=n=>closes.length>=n?closes.slice(-n).reduce((a,b)=>a+b,0)/n:null;
+ let gains=0,losses=0;for(let i=Math.max(1,closes.length-14);i<closes.length;i++){const d=closes[i]-closes[i-1];if(d>0)gains+=d;else losses-=d;}
+ const periods=Math.min(14,Math.max(0,closes.length-1)),avgGain=periods?gains/periods:0,avgLoss=periods?losses/periods:0;
+ const rsi=periods?(avgLoss===0?100:100-(100/(1+avgGain/avgLoss))):null;
+ const trs=[];for(let i=1;i<candles.length;i++){const c=candles[i],prev=candles[i-1].close;trs.push(Math.max(c.high-c.low,Math.abs(c.high-prev),Math.abs(c.low-prev)));}
+ const atr=trs.length>=14?trs.slice(-14).reduce((a,b)=>a+b,0)/14:null;const recent=candles.slice(-50);
+ return {sma20:sma(20),sma50:sma(50),rsi14:rsi,atr14:atr,support_50:recent.length?Math.min(...recent.map(x=>x.low)):null,resistance_50:recent.length?Math.max(...recent.map(x=>x.high)):null,calculation_note:"Computed from returned OHLC candles; RSI/ATR are simple rolling estimates, not broker indicators."};
+}
+async function forexMarket(env,symbol,interval="1h",outputsize=100){
+  if(String(env.FOREX_DATA_PROVIDER||"").toLowerCase()!=="twelvedata"||!env.FOREX_DATA_API_KEY)
+    return {available:false,provider:null,message:"Live market data is not configured. Add FOREX_DATA_PROVIDER=twelvedata and FOREX_DATA_API_KEY in Worker settings."};
+  const url=new URL("https://api.twelvedata.com/time_series");
+  url.searchParams.set("symbol",symbol);url.searchParams.set("interval",interval);url.searchParams.set("outputsize",String(Math.min(500,Math.max(20,outputsize))));url.searchParams.set("apikey",env.FOREX_DATA_API_KEY);url.searchParams.set("format","JSON");
+  const response=await fetch(url.toString(),{headers:{Accept:"application/json"}});
+  const payload=await response.json().catch(()=>({}));
+  if(!response.ok||payload.status==="error"||!Array.isArray(payload.values))return {available:false,provider:"Twelve Data",message:forexText(payload.message||`Market data provider returned HTTP ${response.status}.`,400)};
+  const candles=payload.values.slice().reverse().map(x=>({time:x.datetime,open:Number(x.open),high:Number(x.high),low:Number(x.low),close:Number(x.close),volume:x.volume==null?null:Number(x.volume)})).filter(x=>[x.open,x.high,x.low,x.close].every(Number.isFinite));
+  const latest=candles[candles.length-1]||null,previous=candles[candles.length-2]||null;
+  return {available:true,provider:"Twelve Data",symbol,interval,timezone:payload.meta?.exchange_timezone||"provider time",currency_base:payload.meta?.currency_base||null,currency_quote:payload.meta?.currency_quote||null,latest,change:latest&&previous?latest.close-previous.close:null,change_percent:latest&&previous&&previous.close?(latest.close-previous.close)/previous.close*100:null,indicators:forexIndicators(candles),candles};
+}
+async function forexSave(db,bid,table,fields,body,id=null){
+  const now=forexNow();const clean={};for(const f of fields){if(body[f]!==undefined)clean[f]=typeof body[f]==="string"?forexText(body[f],f.endsWith("_json")?12000:3000):body[f];}
+  if(id){const old=await forexOne(db,`SELECT * FROM ${table} WHERE id=? AND business_id=?`,id,bid);if(!old)return null;const keys=Object.keys(clean);if(!keys.length)return old;const vals=keys.map(k=>clean[k]);await db.prepare(`UPDATE ${table} SET ${keys.map(k=>`${k}=?`).join(",")},updated_at=? WHERE id=? AND business_id=?`).bind(...vals,now,id,bid).run();return await forexOne(db,`SELECT * FROM ${table} WHERE id=? AND business_id=?`,id,bid);}
+  const rid=crypto.randomUUID(),keys=Object.keys(clean);const cols=["id","business_id",...keys,"created_at","updated_at"];const vals=[rid,bid,...keys.map(k=>clean[k]),now,now];await db.prepare(`INSERT INTO ${table} (${cols.join(",")}) VALUES (${cols.map(()=>"?").join(",")})`).bind(...vals).run();return await forexOne(db,`SELECT * FROM ${table} WHERE id=? AND business_id=?`,rid,bid);
+}
+async function handleForexRequest(request,env,url,auth){
+ const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,""),parts=path.split("/").filter(Boolean),resource=parts[1]||"",id=parts[2]?decodeURIComponent(parts[2]):"",method=request.method;
+ try{
+  if(path==="/forex/bootstrap"&&method==="GET"){
+   const [setups,journal,trades,watchlist]=await Promise.all([
+    forexRows(db,"SELECT * FROM forex_setups WHERE business_id=? ORDER BY updated_at DESC LIMIT 100",bid),
+    forexRows(db,"SELECT * FROM forex_journal WHERE business_id=? ORDER BY trade_date DESC,created_at DESC LIMIT 100",bid),
+    forexRows(db,"SELECT * FROM forex_paper_trades WHERE business_id=? ORDER BY opened_at DESC LIMIT 100",bid),
+    forexRows(db,"SELECT * FROM forex_watchlist WHERE business_id=? ORDER BY sort_order ASC,created_at ASC",bid)
+   ]);
+   return forexOut({success:true,business:{id:bid,name:auth.business_name},provider:{name:"Twelve Data",configured:String(env.FOREX_DATA_PROVIDER||"").toLowerCase()==="twelvedata"&&!!env.FOREX_DATA_API_KEY},records:{setups,journal,trades,watchlist},counts:{setups:setups.length,journal:journal.length,paper_trades:trades.length,watchlist:watchlist.length}});
+  }
+  if(path==="/forex/market"&&method==="GET"){
+   const symbol=forexSymbol(url.searchParams.get("symbol"));if(!symbol)return errorResponse("Use a valid currency pair such as EUR/USD.",400);
+   const interval=forexInterval(url.searchParams.get("interval"));const market=await forexMarket(env,symbol,interval,Number(url.searchParams.get("outputsize"))||100);
+   if(market.available){await db.prepare("INSERT INTO forex_market_snapshots (id,business_id,symbol,interval,provider,payload_json,created_at) VALUES (?,?,?,?,?,?,?)").bind(crypto.randomUUID(),bid,symbol,interval,market.provider,JSON.stringify(market),forexNow()).run();}
+   return forexOut({success:true,market},market.available?200:503);
+  }
+  if(path==="/forex/analyze"&&method==="POST"){
+   if(!env.AI)return errorResponse("Workers AI binding AI is missing.",503);const b=await forexBody(request);if(!b)return errorResponse("Valid JSON body required.",400);
+   const symbol=forexSymbol(b.symbol);if(!symbol)return errorResponse("Enter a valid currency pair.",400);
+   const interval=forexInterval(b.interval);const market=await forexMarket(env,symbol,interval,120);if(!market.available)return errorResponse(market.message||"Live market data is unavailable. Configure the data provider before requesting a live analysis.",503);
+   const higherInterval=forexInterval(b.higher_interval||"4h");const higherMarket=higherInterval===interval?market:await forexMarket(env,symbol,higherInterval,100);
+   const context=forexText(b.context||"",1500),style=forexText(b.trading_style||"Not specified",80),risk=forexText(b.risk_rules||"Not supplied",500);
+   const prompt=`Analyse ${symbol} on ${interval}. Market provider: ${market.provider}. Latest candle: ${JSON.stringify(market.latest)}. Computed technical indicators: ${JSON.stringify(market.indicators)}. Recent OHLC candles (oldest to newest): ${JSON.stringify(market.candles.slice(-80))}. Higher-timeframe context (${higherInterval}): ${higherMarket.available?JSON.stringify({latest:higherMarket.latest,indicators:higherMarket.indicators,candles:higherMarket.candles.slice(-40)}):"Unavailable: "+higherMarket.message}. Trader experience: ${forexText(b.experience||"beginner",30)}. Trading style: ${style}. Trader context: ${context}. Risk rules: ${risk}.\nReturn a structured, evidence-led report with: market_regime, trend_bias, key_levels (support/resistance with values only if inferable from supplied candles), price_structure, momentum, volatility, scenarios (bullish/bearish/neutral with conditions and invalidation), setup_quality (low/medium/high with reasons), risks, what_would_change_the_view, educational_notes, data_limitations. Explicitly state this is analysis, not a guaranteed signal. Do not invent indicators, news, macro events, prices or certainty. If data is insufficient, say so.`;
+   const out=await runAI(env,"You are CAPTIVATE Forex Market Analyst. Be cautious, precise and transparent. Analyse only the supplied market data. Never promise profits, never give certainty, and never instruct automatic execution. Clearly distinguish observed data from interpretation.",prompt,3500,MODELS.TEXT);
+   const raw=cleanResult(extractText(out));const report=extractJsonObject(raw)||{text:raw};
+   const record=await forexSave(db,bid,"forex_setups",["symbol","timeframe","analysis_type","bias","entry_zone","stop_loss","take_profit","invalidation","thesis","status","analysis_json"],{symbol,timeframe:interval,analysis_type:"AI market analysis",bias:forexText(report.trend_bias||"Unclear",40),thesis:raw,status:"Reviewed",analysis_json:JSON.stringify(report)});
+   return forexOut({success:true,provider:market.provider,higher_timeframe:{interval:higherInterval,available:!!higherMarket.available},market_summary:{latest:market.latest,change_percent:market.change_percent},report,record});
+  }
+  const collections={
+   watchlist:{table:"forex_watchlist",fields:["symbol","label","sort_order"],required:["symbol"]},
+   setups:{table:"forex_setups",fields:["symbol","timeframe","analysis_type","bias","entry_zone","stop_loss","take_profit","invalidation","thesis","status","analysis_json"],required:["symbol","thesis"]},
+   journal:{table:"forex_journal",fields:["symbol","trade_date","direction","entry_price","exit_price","stop_loss","take_profit","position_size","risk_amount","pnl_amount","r_multiple","setup_name","emotion","rules_followed","notes","outcome"],required:["symbol","trade_date"]},
+   trades:{table:"forex_paper_trades",fields:["symbol","direction","quantity","entry_price","exit_price","stop_loss","take_profit","opened_at","closed_at","status","pnl_amount","notes"],required:["symbol","direction","quantity","entry_price"]}
+  };
+  const cfg=collections[resource];if(cfg){
+   if(method==="GET"&&!id)return forexOut({success:true,records:await forexRows(db,`SELECT * FROM ${cfg.table} WHERE business_id=? ORDER BY created_at DESC LIMIT 300`,bid)});
+   if(method==="GET"&&id){const row=await forexOne(db,`SELECT * FROM ${cfg.table} WHERE id=? AND business_id=?`,id,bid);return row?forexOut({success:true,record:row}):errorResponse("Forex record not found.",404);}
+   if(["POST","PUT","PATCH"].includes(method)){
+    const b=await forexBody(request);if(!b)return errorResponse("Valid JSON body required.",400);
+    for(const f of cfg.required)if(!forexText(b[f]??"",3000))return errorResponse(`${f.replaceAll("_"," ")} is required.`,400);
+    if(b.symbol!==undefined&&!forexSymbol(b.symbol))return errorResponse("Invalid currency pair. Use EUR/USD format.",400);
+    const row=await forexSave(db,bid,cfg.table,cfg.fields,b,method==="POST"?null:id);return row?forexOut({success:true,record:row},method==="POST"?201:200):errorResponse("Forex record not found.",404);
+   }
+   if(method==="DELETE"&&id){const result=await db.prepare(`DELETE FROM ${cfg.table} WHERE id=? AND business_id=?`).bind(id,bid).run();return (result.meta?.changes||0)?forexOut({success:true,deleted:id}):errorResponse("Forex record not found.",404);}
+  }
+  return errorResponse("Forex Intelligence endpoint not found.",404);
+ }catch(e){console.error("CAPTIVATE Forex Intelligence API error:",e);return errorResponse("Forex request failed. Confirm migration 0010_forex_intelligence.sql is applied and check Worker logs.",500);}
+}
+
+/* =========================================================
    WORKER
 ========================================================= */
 
@@ -4764,6 +4857,12 @@ export default {
         const auth = await crmGetAuthContext(request,env.CRM_DB);
         if (!auth) return crmAuthError("Sign in to access Music OS.");
         return await handleMusicRequest(request,env,requestUrl,auth);
+      }
+      if (requestPath === "/forex" || requestPath.startsWith("/forex/")) {
+        if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
+        const auth = await crmGetAuthContext(request,env.CRM_DB);
+        if (!auth) return crmAuthError("Sign in to access Forex Intelligence Studio.");
+        return await handleForexRequest(request,env,requestUrl,auth);
       }
       if (requestPath === "/platform" || requestPath.startsWith("/platform/")) {
         if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
