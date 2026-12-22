@@ -4,7 +4,7 @@
    Stable Core Engine + Business OS + Music OS + Social Media OS + Platform Foundation
 ========================================================= */
 
-const API_VERSION = "12.0-forex-intelligence";
+const API_VERSION = "13.0-sports-intelligence";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -4799,6 +4799,100 @@ async function handleForexRequest(request,env,url,auth){
 ========================================================= */
 
 
+
+/* =========================================================
+   CAPTIVATE SPORTS INTELLIGENCE & PREDICTION STUDIO
+   Authenticated, business-scoped fixture, odds, analysis and
+   results tracking. No bookmaker connection or bet execution.
+========================================================= */
+function sportsNow(){ return new Date().toISOString(); }
+function sportsText(v,max=3000){ return String(v ?? "").replace(/[<>]/g,"").trim().slice(0,max); }
+function sportsNum(v,min=-1e9,max=1e9){ if(v===null||v===undefined||v==="") return null; const n=Number(v); return Number.isFinite(n)?Math.min(max,Math.max(min,n)):null; }
+async function sportsBody(request){ try{ const b=await request.json(); return b&&typeof b==="object"&&!Array.isArray(b)?b:null; }catch(_){ return null; } }
+async function sportsRows(db,sql,...args){ const r=await db.prepare(sql).bind(...args).all(); return r.results||[]; }
+async function sportsOne(db,sql,...args){ return db.prepare(sql).bind(...args).first(); }
+function sportsOut(data,status=200){ return osOut({version:API_VERSION,...data},status); }
+const SPORTS_RESOURCES = {
+  fixtures:{table:"sports_fixtures",fields:["sport","competition","season","home_team","away_team","venue","start_time","status","home_score","away_score","notes"]},
+  odds:{table:"sports_odds",fields:["fixture_id","bookmaker","market","selection","odds_decimal","line_value","captured_at","notes"]},
+  predictions:{table:"sports_predictions",fields:["fixture_id","model_name","market","selection","probability","confidence","reasoning","risk_flags","source_data_json","status"]},
+  results:{table:"sports_results",fields:["fixture_id","home_score","away_score","outcome","settled_at","notes"]},
+  watchlist:{table:"sports_watchlist",fields:["fixture_id","label","priority","notes"]}
+};
+async function sportsSave(db,bid,table,fields,body,id=null){
+  const now=sportsNow(),clean={};
+  for(const f of fields){
+    if(body[f]!==undefined){
+      let v=body[f];
+      if(["odds_decimal","line_value","probability","confidence","home_score","away_score","priority"].includes(f)) v=sportsNum(v,0, f==="probability"||f==="confidence"?100:1e9);
+      else if(typeof v==="string") v=sportsText(v,f==="reasoning"||f==="notes"||f==="source_data_json"?12000:1000);
+      clean[f]=v;
+    }
+  }
+  if(id){
+    const old=await sportsOne(db,`SELECT * FROM ${table} WHERE id=? AND business_id=?`,id,bid);
+    if(!old) return null;
+    const keys=Object.keys(clean); if(!keys.length) return old;
+    await db.prepare(`UPDATE ${table} SET ${keys.map(k=>`${k}=?`).join(",")},updated_at=? WHERE id=? AND business_id=?`)
+      .bind(...keys.map(k=>clean[k]),now,id,bid).run();
+    return await sportsOne(db,`SELECT * FROM ${table} WHERE id=? AND business_id=?`,id,bid);
+  }
+  const rid=crypto.randomUUID(),keys=Object.keys(clean),cols=["id","business_id",...keys,"created_at","updated_at"];
+  await db.prepare(`INSERT INTO ${table} (${cols.join(",")}) VALUES (${cols.map(()=>"?").join(",")})`)
+    .bind(rid,bid,...keys.map(k=>clean[k]),now,now).run();
+  return await sportsOne(db,`SELECT * FROM ${table} WHERE id=? AND business_id=?`,rid,bid);
+}
+async function handleSportsRequest(request,env,url,auth){
+  const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,""),parts=path.split("/").filter(Boolean);
+  const resource=parts[1]||"",id=parts[2]?decodeURIComponent(parts[2]):"",method=request.method;
+  try{
+    if(path==="/sports/bootstrap"&&method==="GET"){
+      const [fixtures,odds,predictions,results,watchlist]=await Promise.all([
+        sportsRows(db,"SELECT * FROM sports_fixtures WHERE business_id=? ORDER BY start_time DESC LIMIT 300",bid),
+        sportsRows(db,"SELECT * FROM sports_odds WHERE business_id=? ORDER BY captured_at DESC LIMIT 600",bid),
+        sportsRows(db,"SELECT * FROM sports_predictions WHERE business_id=? ORDER BY created_at DESC LIMIT 300",bid),
+        sportsRows(db,"SELECT * FROM sports_results WHERE business_id=? ORDER BY settled_at DESC LIMIT 300",bid),
+        sportsRows(db,"SELECT * FROM sports_watchlist WHERE business_id=? ORDER BY created_at DESC LIMIT 300",bid)
+      ]);
+      return sportsOut({success:true,business:{id:bid,name:auth.business_name},provider:{live_fixtures:false,bookmaker_odds:false,note:"Fixtures and odds are manually entered/imported in this release; no live provider feed is represented as connected."},records:{fixtures,odds,predictions,results,watchlist},counts:{fixtures:fixtures.length,upcoming:fixtures.filter(x=>!["completed","cancelled"].includes(String(x.status||"").toLowerCase())).length,predictions:predictions.length,results:results.length,watchlist:watchlist.length}});
+    }
+    if(path==="/sports/analyze"&&method==="POST"){
+      if(!env.AI) return errorResponse("Workers AI binding AI is missing.",503);
+      const b=await sportsBody(request); if(!b) return errorResponse("Valid JSON body required.",400);
+      const fixture=await sportsOne(db,"SELECT * FROM sports_fixtures WHERE id=? AND business_id=?",sportsText(b.fixture_id,100),bid);
+      if(!fixture) return errorResponse("Save the fixture in this business workspace before analysis.",404);
+      const suppliedStats=sportsText(b.stats||"",9000),form=sportsText(b.form||"",5000),context=sportsText(b.context||"",5000);
+      const odds=await sportsRows(db,"SELECT bookmaker,market,selection,odds_decimal,line_value FROM sports_odds WHERE fixture_id=? AND business_id=? ORDER BY captured_at DESC LIMIT 100",fixture.id,bid);
+      const prompt=`You are a cautious sports research assistant. Analyze only the supplied data. Do not invent recent form, injuries, lineups, standings, weather, live scores, odds, or statistics. If data is missing, state that clearly. Never guarantee outcomes, give staking instructions, or recommend placing a bet. Return JSON with keys: summary (string), factors_for_home (array), factors_for_away (array), uncertainties (array), markets (array of {market,selection,estimated_probability_percent,confidence_percent,reasoning}), data_gaps (array). Estimated probabilities must be explicitly uncertain and should not be presented as calibrated forecasts. If evidence is inadequate, use null probabilities. Fixture: ${JSON.stringify(fixture)}. User-supplied statistics: ${suppliedStats}. Form/context: ${form}. Other context: ${context}. Saved manually entered odds: ${JSON.stringify(odds)}.`;
+      const result=await env.AI.run(MODELS.TEXT,{messages:[{role:"system",content:"You provide careful, evidence-limited sports analysis. Never fabricate data or promise results."},{role:"user",content:prompt}],max_tokens:1300,temperature:0.2});
+      const raw=String(result?.response||result?.output_text||"").trim();
+      let report; try{ const match=raw.match(/\{[\s\S]*\}/); report=match?JSON.parse(match[0]):{summary:raw,markets:[],uncertainties:["The model did not return structured JSON."]}; }catch(_){ report={summary:raw,markets:[],uncertainties:["The model response could not be parsed as JSON."]}; }
+      const saved=[];
+      for(const m of (Array.isArray(report.markets)?report.markets:[]).slice(0,12)){
+        const p=sportsNum(m.estimated_probability_percent,0,100),c=sportsNum(m.confidence_percent,0,100);
+        if(!m.market||!m.selection) continue;
+        const rec=await sportsSave(db,bid,"sports_predictions",SPORTS_RESOURCES.predictions.fields,{fixture_id:fixture.id,model_name:MODELS.TEXT,market:sportsText(m.market,120),selection:sportsText(m.selection,160),probability:p,confidence:c,reasoning:sportsText(m.reasoning||"",3000),risk_flags:JSON.stringify(report.uncertainties||[]),source_data_json:JSON.stringify({stats:suppliedStats,form,context,odds}),status:"research_only"});
+        if(rec) saved.push(rec);
+      }
+      return sportsOut({success:true,fixture,report,saved_predictions:saved,disclaimer:"Research estimates only—not guaranteed outcomes, betting advice, or a recommendation to stake money."});
+    }
+    const cfg=SPORTS_RESOURCES[resource];
+    if(cfg){
+      if(method==="GET"&&!id) return sportsOut({success:true,records:await sportsRows(db,`SELECT * FROM ${cfg.table} WHERE business_id=? ORDER BY created_at DESC LIMIT 500`,bid)});
+      if(method==="GET"&&id){const row=await sportsOne(db,`SELECT * FROM ${cfg.table} WHERE id=? AND business_id=?`,id,bid);return row?sportsOut({success:true,record:row}):errorResponse("Sports record not found.",404);}
+      if(method==="POST"||method==="PUT"||method==="PATCH"){
+        const b=await sportsBody(request);if(!b)return errorResponse("Valid JSON body required.",400);
+        if(resource==="odds"&&(!b.fixture_id||!b.bookmaker||!b.market||!b.selection||sportsNum(b.odds_decimal,1,10000)===null||Number(b.odds_decimal)<=1))return errorResponse("Odds require a saved fixture, bookmaker, market, selection and decimal odds greater than 1.",400);
+        if(resource!=="fixtures"&&b.fixture_id){const f=await sportsOne(db,"SELECT id FROM sports_fixtures WHERE id=? AND business_id=?",sportsText(b.fixture_id,100),bid);if(!f)return errorResponse("Fixture not found in this business workspace.",404);}
+        const row=await sportsSave(db,bid,cfg.table,cfg.fields,b,method==="POST"?null:id);
+        return row?sportsOut({success:true,record:row},method==="POST"?201:200):errorResponse("Sports record not found.",404);
+      }
+      if(method==="DELETE"&&id){const r=await db.prepare(`DELETE FROM ${cfg.table} WHERE id=? AND business_id=?`).bind(id,bid).run();return (r.meta?.changes||0)?sportsOut({success:true,deleted:id}):errorResponse("Sports record not found.",404);}
+    }
+    return errorResponse("Sports Intelligence endpoint not found.",404);
+  }catch(e){console.error("CAPTIVATE Sports Intelligence error:",e);return errorResponse("Sports Intelligence request failed. Check the Worker logs and confirm migration 0011_sports_intelligence.sql has been applied.",500);}
+}
+
 export default {
 
   async scheduled(controller, env, ctx) {
@@ -4857,6 +4951,12 @@ export default {
         const auth = await crmGetAuthContext(request,env.CRM_DB);
         if (!auth) return crmAuthError("Sign in to access Music OS.");
         return await handleMusicRequest(request,env,requestUrl,auth);
+      }
+      if (requestPath === "/sports" || requestPath.startsWith("/sports/")) {
+        if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
+        const auth = await crmGetAuthContext(request,env.CRM_DB);
+        if (!auth) return crmAuthError("Sign in to access Sports Intelligence Studio.");
+        return await handleSportsRequest(request,env,requestUrl,auth);
       }
       if (requestPath === "/forex" || requestPath.startsWith("/forex/")) {
         if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
