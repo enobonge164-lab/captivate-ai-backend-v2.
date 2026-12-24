@@ -4,7 +4,7 @@
    Stable Core Engine + Business OS + Music OS + Social Media OS + Platform Foundation
 ========================================================= */
 
-const API_VERSION = "13.0-sports-intelligence";
+const API_VERSION = "14.0-intelligence-core";
 
 /*
    v7.5 changes the image engine to the Cloudflare-hosted
@@ -4893,6 +4893,98 @@ async function handleSportsRequest(request,env,url,auth){
   }catch(e){console.error("CAPTIVATE Sports Intelligence error:",e);return errorResponse("Sports Intelligence request failed. Check the Worker logs and confirm migration 0011_sports_intelligence.sql has been applied.",500);}
 }
 
+
+/* =========================================================
+   CAPTIVATE INTELLIGENCE CORE
+   Shared Brain, task-based model routing, approved agent runs
+   and Do-It-For-Me orchestration. All records are business-scoped.
+========================================================= */
+const CAPTIVATE_AGENT_TYPES = {
+  customer_support: {name:"Customer Support Agent",prompt:"You are CAPTIVATE Customer Support Agent. Draft empathetic, accurate customer replies, classify issues, suggest next actions and escalate safety, legal, refund or account-access decisions to a human. Never claim a ticket was sent or changed."},
+  whatsapp_assistant: {name:"WhatsApp Business Assistant",prompt:"You are CAPTIVATE WhatsApp Business Assistant. Draft concise WhatsApp replies, customer follow-ups and conversation summaries. Never claim a message was sent; provider connection and human approval are required."},
+  lead_generation: {name:"Lead Generation Agent",prompt:"You are CAPTIVATE Lead Generation Agent. Build ideal-customer profiles, qualification questions, ethical prospecting plans and lead scoring from supplied information. Do not invent real leads or claim external prospect discovery."},
+  sales_assistant: {name:"AI Sales Assistant",prompt:"You are CAPTIVATE AI Sales Assistant. Help with discovery questions, product positioning, objection handling, proposals and follow-up drafts. Do not invent product facts, pricing or guarantees."},
+  business_analyst: {name:"AI Business Analyst",prompt:"You are CAPTIVATE AI Business Analyst. Analyze only supplied business data, show assumptions, identify trends and recommend measurable next steps. Never fabricate metrics."},
+  research_agent: {name:"AI Research Agent",prompt:"You are CAPTIVATE AI Research Agent. Produce structured research briefs from the supplied context, distinguish verified facts from assumptions, identify gaps and suggest sources to verify. Do not pretend to browse external sources."}
+};
+const CAPTIVATE_MODEL_ROUTES = {
+  text: [MODELS.TEXT], writing: [MODELS.TEXT], analysis: [MODELS.TEXT], code: [MODELS.CODE,MODELS.TEXT], vision: [MODELS.VISION,MODELS.TEXT]
+};
+function intelligenceJson(data,status=200){return jsonResponse(data,status);}
+function intelligenceParse(raw){const t=cleanResult(extractText(raw));try{return JSON.parse(t.replace(/^```(?:json)?/i,'').replace(/```$/,'').trim());}catch(_){const a=t.indexOf('{'),z=t.lastIndexOf('}');if(a>=0&&z>a){try{return JSON.parse(t.slice(a,z+1));}catch(__){}}return null;}}
+function intelligenceSafeModel(kind){return CAPTIVATE_MODEL_ROUTES[kind]||CAPTIVATE_MODEL_ROUTES.text;}
+async function intelligenceRun(env,kind,system,prompt,maxTokens=4096){
+ const candidates=intelligenceSafeModel(kind);let last;
+ for(const model of candidates){try{return {response:await runAI(env,system,prompt,maxTokens,model),model,fallback:candidates.indexOf(model)>0};}catch(e){last=e;}}
+ throw last||new Error('No configured model is available.');
+}
+async function handleIntelligenceRequest(request,env,url,auth){
+ const db=env.CRM_DB,bid=auth.business_id,path=url.pathname.replace(/\/+$/,'')||'/intelligence';
+ try{
+  if(path==='/intelligence/bootstrap'&&request.method==='GET'){
+   const memories=await musicRows(db,'SELECT id,category,title,content,created_at,updated_at FROM captivate_brain_memories WHERE business_id=? ORDER BY updated_at DESC LIMIT 100',bid);
+   const agents=await musicRows(db,'SELECT agent_type,COUNT(*) runs,MAX(created_at) last_run FROM captivate_agent_runs WHERE business_id=? GROUP BY agent_type',bid);
+   const plans=await musicRows(db,'SELECT id,title,status,created_at,updated_at FROM captivate_orchestrations WHERE business_id=? ORDER BY created_at DESC LIMIT 20',bid);
+   return intelligenceJson({success:true,version:API_VERSION,workspace:{name:'CAPTIVATE Intelligence',business_id:bid},memories,agents,plans,agents_available:Object.entries(CAPTIVATE_AGENT_TYPES).map(([id,v])=>({id,name:v.name})),model_routes:Object.keys(CAPTIVATE_MODEL_ROUTES).map(kind=>({kind,models:CAPTIVATE_MODEL_ROUTES[kind]})),guardrails:{brain:'Only information you save is stored as shared business context.',do_it_for_me:'Plans require explicit approval before execution. External publishing, messaging, payments and account changes are never silently executed.',routing:'Only allow-listed Cloudflare Workers AI models are selectable.'}});
+  }
+  if(path==='/intelligence/brain/memories'&&request.method==='POST'){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);
+   const title=musicText(b.title,180),content=musicText(b.content,12000),category=musicText(b.category||'general',60);
+   if(!title||!content)return errorResponse('Memory title and content are required.',400);
+   const id=osId(),now=musicNow();await db.prepare('INSERT INTO captivate_brain_memories (id,business_id,category,title,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?)').bind(id,bid,category,title,content,now,now).run();
+   return intelligenceJson({success:true,memory:await musicOne(db,'SELECT id,category,title,content,created_at,updated_at FROM captivate_brain_memories WHERE id=? AND business_id=?',id,bid)},201);
+  }
+  if(path.startsWith('/intelligence/brain/memories/')&&request.method==='DELETE'){
+   const id=decodeURIComponent(path.split('/').pop());const r=await db.prepare('DELETE FROM captivate_brain_memories WHERE id=? AND business_id=?').bind(id,bid).run();return (r.meta?.changes||0)?intelligenceJson({success:true,deleted:id}):errorResponse('Memory not found.',404);
+  }
+  if(path==='/intelligence/brain/ask'&&request.method==='POST'){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const question=musicText(b.question||b.prompt,8000);if(!question)return errorResponse('Question is required.',400);
+   const memories=await musicRows(db,'SELECT category,title,content FROM captivate_brain_memories WHERE business_id=? ORDER BY updated_at DESC LIMIT 40',bid);
+   const context=memories.map(m=>`[${m.category}] ${m.title}: ${m.content}`).join('\n');
+   const run=await intelligenceRun(env,'analysis','You are CAPTIVATE Brain, the shared intelligence layer for a business workspace. Use only the supplied saved context and the current question. Clearly say when context is insufficient. Do not claim access to other workspace records unless included.',`BUSINESS CONTEXT:\n${context||'No saved Brain memories yet.'}\n\nQUESTION:\n${question}`,4096);
+   return intelligenceJson({success:true,answer:cleanResult(extractText(run.response)),model:run.model,used_memory_count:memories.length});
+  }
+  if(path==='/intelligence/routing'&&request.method==='GET')return intelligenceJson({success:true,routes:Object.entries(CAPTIVATE_MODEL_ROUTES).map(([kind,models])=>({kind,models,primary:models[0],fallback:models[1]||null})),policy:'Allow-listed model routes; provider secrets remain in Worker secrets.'});
+  if(path==='/intelligence/agents/run'&&request.method==='POST'){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const type=musicText(b.agent_type,60),spec=CAPTIVATE_AGENT_TYPES[type];if(!spec)return errorResponse('Unknown Business AI agent.',400,{available:Object.keys(CAPTIVATE_AGENT_TYPES)});
+   const task=musicText(b.task||b.prompt,10000);if(!task)return errorResponse('Agent task is required.',400);
+   const memories=await musicRows(db,'SELECT title,content FROM captivate_brain_memories WHERE business_id=? ORDER BY updated_at DESC LIMIT 20',bid);
+   const context=memories.map(m=>m.title+': '+m.content).join('\n');const run=await intelligenceRun(env,'analysis',spec.prompt,`BUSINESS CONTEXT:\n${context||'No saved business context.'}\n\nUSER TASK:\n${task}`,4096);
+   const id=osId(),now=musicNow(),output=cleanResult(extractText(run.response));await db.prepare('INSERT INTO captivate_agent_runs (id,business_id,agent_type,input_text,output_text,model,status,created_at) VALUES (?,?,?,?,?,?,?,?)').bind(id,bid,type,task,output,run.model,'completed',now).run();
+   return intelligenceJson({success:true,run:{id,agent_type:type,name:spec.name,output,model:run.model,status:'completed',created_at:now}});
+  }
+  if(path==='/intelligence/do-it-for-me/plan'&&request.method==='POST'){
+   const b=await musicBody(request);if(!b)return errorResponse('Valid JSON body required.',400);const goal=musicText(b.goal||b.request,8000);if(!goal)return errorResponse('Task goal is required.',400);
+   const memories=await musicRows(db,'SELECT title,content FROM captivate_brain_memories WHERE business_id=? ORDER BY updated_at DESC LIMIT 20',bid);const ctx=memories.map(m=>m.title+': '+m.content).join('\n');
+   const allowed=SUPPORTED_TOOLS.filter(x=>!['image-generator','video-generator','voice-studio'].includes(x));
+   const prompt=`Create a safe, actionable execution plan for this goal. Return JSON only: {"title":"...","summary":"...","steps":[{"title":"...","tool":"one allowed tool id or manual","input":"complete input prompt","purpose":"..."}],"risks":["..."],"requires_external_action":false}. Maximum 6 steps. Every tool must be one of: ${allowed.join(', ')} or manual. Do not plan external posting, sending messages, payments, deleting records, changing accounts or making purchases. Such actions must be manual and require separate provider authorization.\nSAVED CONTEXT:\n${ctx||'None'}\nGOAL:\n${goal}`;
+   const run=await intelligenceRun(env,'analysis','You are CAPTIVATE Do-It-For-Me AI, a careful task planner. Never claim actions have happened. Produce valid JSON only.',prompt,4096);const parsed=intelligenceParse(run.response);if(!parsed||!Array.isArray(parsed.steps))return errorResponse('The planner could not produce a valid structured plan. Please retry.',502);
+   const steps=parsed.steps.slice(0,6).map((x,i)=>({id:osId(),position:i+1,title:musicText(x.title||`Step ${i+1}`,180),tool:allowed.includes(x.tool)?x.tool:'manual',input:musicText(x.input,10000),purpose:musicText(x.purpose,500),status:'awaiting_approval'}));
+   const id=osId(),now=musicNow(),title=musicText(parsed.title||goal.slice(0,150),180);await db.prepare('INSERT INTO captivate_orchestrations (id,business_id,title,goal,summary,steps_json,risks_json,status,approved_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(id,bid,title,goal,musicText(parsed.summary,3000),JSON.stringify(steps),JSON.stringify(Array.isArray(parsed.risks)?parsed.risks.slice(0,10):[]),'awaiting_approval',null,now,now).run();
+   return intelligenceJson({success:true,plan:{id,title,goal,summary:musicText(parsed.summary,3000),steps,risks:Array.isArray(parsed.risks)?parsed.risks.slice(0,10):[],status:'awaiting_approval',model:run.model},approval_required:true});
+  }
+  const planMatch=path.match(/^\/intelligence\/do-it-for-me\/plans\/([^/]+)\/(approve|execute)$/);
+  if(planMatch&&request.method==='POST'){
+   const id=decodeURIComponent(planMatch[1]),action=planMatch[2],plan=await musicOne(db,'SELECT * FROM captivate_orchestrations WHERE id=? AND business_id=?',id,bid);if(!plan)return errorResponse('Task plan not found.',404);
+   if(action==='approve') {if(plan.status!=='awaiting_approval')return errorResponse('Only plans awaiting approval can be approved.',409);const now=musicNow();await db.prepare("UPDATE captivate_orchestrations SET status='approved',approved_at=?,updated_at=? WHERE id=? AND business_id=?").bind(now,now,id,bid).run();return intelligenceJson({success:true,status:'approved',message:'Plan approved. You may now execute its internal AI generation steps.'});}
+   if(plan.status!=='approved'&&plan.status!=='running')return errorResponse('Approve this plan before execution.',409);
+   const steps=JSON.parse(plan.steps_json||'[]');let completed=0;const outputs=[];
+   for(const step of steps){if(step.tool==='manual'){outputs.push({step:step.title,status:'manual_required',output:'This step requires a human action and is not executed by CAPTIVATE.'});continue;}
+    try{const tool=step.tool,body={type:tool,topic:step.input,prompt:step.input,request:step.input,idea:step.input};let result;
+     if(tool==='website-builder')result=await generateWebsiteBuilder(env,body);else if(tool==='app-builder')result=await generateAppBuilder(env,body);else if(tool==='code-generator')result=await generateCodeGenerator(env,body);else if(tool==='business-tool-builder')result=await generateBusinessToolBuilder(env,body);else if(tool==='gaming-assistant')result=await generateGamingAssistant(env,body);else if(tool==='gaming-tools')result=await generateGamingTools(env,gamingToolsRequestFromBody(body));else if(tool==='game-story-generator')result=await generateGameStoryGenerator(env,body);else if(tool==='image-generator'||tool==='thumbnail-generator'||tool==='video-generator'||tool==='voice-studio')result={success:false,state:'provider_dependent',message:'Media generation is not automatically executed by the task runner. Open the dedicated studio.'};else{const p=buildUserPrompt(tool,body),sys=TOOL_PROMPTS[tool]||NEW_TOOL_PROMPTS[tool];const rr=await intelligenceRun(env,isCodeTool(tool)?'code':'writing',sys,p,4096);result={success:true,result:cleanResult(extractText(rr.response)),model:rr.model};}
+     outputs.push({step:step.title,tool,status:result?.success===false?'manual_required':'completed',output:result});if(result?.success!==false)completed++;
+    }catch(e){outputs.push({step:step.title,tool:step.tool,status:'failed',error:e?.message||'Execution failed'});}
+   }
+   const status=outputs.every(x=>x.status==='completed')?'completed':completed?'partially_completed':'needs_manual_action',now=musicNow();await db.prepare('UPDATE captivate_orchestrations SET status=?,result_json=?,updated_at=? WHERE id=? AND business_id=?').bind(status,JSON.stringify(outputs),now,id,bid).run();return intelligenceJson({success:true,status,completed_steps:completed,total_steps:steps.length,outputs,notice:'Only internal AI generation steps were executed. No external message, post, payment or account change was made.'});
+  }
+  if(path==='/intelligence/do-it-for-me/plans'&&request.method==='GET'){
+   const rows=await musicRows(db,'SELECT id,title,goal,summary,steps_json,risks_json,status,result_json,approved_at,created_at,updated_at FROM captivate_orchestrations WHERE business_id=? ORDER BY created_at DESC LIMIT 30',bid);return intelligenceJson({success:true,plans:rows.map(x=>({...x,steps:JSON.parse(x.steps_json||'[]'),risks:JSON.parse(x.risks_json||'[]'),results:x.result_json?JSON.parse(x.result_json):[]}))});
+  }
+  return errorResponse('CAPTIVATE Intelligence endpoint not found.',404);
+ }catch(e){console.error('CAPTIVATE Intelligence error:',e);return errorResponse(e?.message||'Intelligence request failed. Confirm migration 0012 is applied.',500);}
+}
+
+
 export default {
 
   async scheduled(controller, env, ctx) {
@@ -4963,6 +5055,12 @@ export default {
         const auth = await crmGetAuthContext(request,env.CRM_DB);
         if (!auth) return crmAuthError("Sign in to access Forex Intelligence Studio.");
         return await handleForexRequest(request,env,requestUrl,auth);
+      }
+      if (requestPath === "/intelligence" || requestPath.startsWith("/intelligence/")) {
+        if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
+        const auth = await crmGetAuthContext(request,env.CRM_DB);
+        if (!auth) return crmAuthError("Sign in to access CAPTIVATE Intelligence.");
+        return await handleIntelligenceRequest(request,env,requestUrl,auth);
       }
       if (requestPath === "/platform" || requestPath.startsWith("/platform/")) {
         if (!env.CRM_DB) return errorResponse("Cloudflare D1 binding CRM_DB is missing.",500);
